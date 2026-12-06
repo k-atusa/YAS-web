@@ -42,6 +42,12 @@ jobs:
           npm ci
           npm run build
 
+      - name: Verify Backend (go vet & tests with embedded frontend)
+        working-directory: backend
+        run: |
+          go vet ./...
+          go test -v ./...
+
       - name: Extract version from tag
         id: vars
         run: |
@@ -58,23 +64,23 @@ jobs:
           mkdir -p ../dist-release
 
           # Windows amd64
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" \
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -trimpath \
             -o "../dist-release/yas-web-${VERSION}-windows-amd64.exe" ./cmd/server
 
           # Windows arm64
-          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="-s -w" \
+          CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -ldflags="-s -w" -trimpath \
             -o "../dist-release/yas-web-${VERSION}-windows-arm64.exe" ./cmd/server
 
           # Linux amd64
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" \
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -trimpath \
             -o "../dist-release/yas-web-${VERSION}-linux-amd64" ./cmd/server
 
           # Linux arm64
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" \
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -trimpath \
             -o "../dist-release/yas-web-${VERSION}-linux-arm64" ./cmd/server
 
           # macOS arm64
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" \
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -trimpath \
             -o "../dist-release/yas-web-${VERSION}-darwin-arm64" ./cmd/server
 
       - name: Upload Binaries to GitHub Release

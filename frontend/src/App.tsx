@@ -1,13 +1,14 @@
 import { KeysTab } from "./components/tabs/KeysTab";
 import { formatBytes, truncateKey } from "./helpers";
 import { IconContacts, IconKey, IconEncrypt, IconDecrypt } from "./icons";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import SparkMD5 from "spark-md5";
 import { toast } from "sonner";
 import { Toaster } from "./components/ui/sonner";
 import {
 	getAccountByUsername,
 	getMyPrivateKeyVault,
+	getLoginParams,
 	verifyPassword,
 	deleteAccount,
 	login as loginApi,
@@ -20,15 +21,19 @@ import {
 	verifyWebAuthnRegistration,
 	getWebAuthnAuthenticateOptions,
 	verifyWebAuthnAuthentication,
+	getWebAuthnLoginOptions,
+	verifyWebAuthnLogin,
 	listWebAuthnCredentials,
 	deleteWebAuthnCredential,
 	updateWebAuthnCredentialMasterKey,
-	fetchDictionaryPassphrase,
 } from "./api";
 import {
 	buildAccountPayload,
 	decryptStoredPrivateKeyClient,
 	generateKeyPair,
+	generateRandomMasterKey,
+	generateRandomAuthSalt,
+	deriveAccountAuthVerifier,
 	validateKeyPair,
 	cleanBase64Key,
 	formatUsagKey,
@@ -62,6 +67,20 @@ const TAB_INDEX: Record<Tab, number> = {
 
 const USERNAME_REGEX = /^[A-Za-z][A-Za-z0-9]{1,15}$/;
 const USERNAME_RULE_MESSAGE = "아이디는 영문으로 시작하는 2~16자의 영문·숫자만 사용할 수 있습니다 (한글·특수문자·공백 불가).";
+
+function validatePasswordStrength(password: string): string | null {
+	if (password.length < 10) {
+		return "비밀번호는 최소 10자 이상이어야 합니다";
+	}
+	const hasUpper = /[A-Z]/.test(password);
+	const hasLower = /[a-z]/.test(password);
+	const hasNumber = /[0-9]/.test(password);
+	const hasSpecial = /[^A-Za-z0-9]/.test(password);
+	if (!hasUpper || !hasLower || !hasNumber || !hasSpecial) {
+		return "비밀번호가 약합니다: 대문자, 소문자, 숫자, 특수문자를 포함해주세요";
+	}
+	return null;
+}
 
 const App = () => {
 	/* Auth */
@@ -139,7 +158,7 @@ const App = () => {
 	const [copySecretStatus, setCopySecretStatus] = useState<"idle" | "copied" | "error">("idle");
 
 	/* WebAuthn & Zero-Knowledge Session (R0 held only in volatile memory) */
-	const [webauthnAvailable, setWebauthnAvailable] = useState(false);
+	const [webauthnAvailable, setWebauthnAvailable] = useState(() => isWebAuthnAvailable());
 	const [webauthnAuthBusy, setWebauthnAuthBusy] = useState(false);
 	const [passkeys, setPasskeys] = useState<PasskeyCredentialItem[]>([]);
 	const [passkeysBusy, setPasskeysBusy] = useState(false);
@@ -150,6 +169,8 @@ const App = () => {
 		description?: string;
 		inputLabel?: string;
 		inputPlaceholder?: string;
+		inputOptional?: boolean;
+		hideSecretInput?: boolean;
 		confirmLabel?: string;
 		danger?: boolean;
 		extraInputLabel?: string;
@@ -253,28 +274,37 @@ const App = () => {
 		inner.style.setProperty('--nav-active-w', `${w}px`);
 	};
 
-	useLayoutEffect(updateNavHighlight, [tab, pressedTab]);
+	const canLogin = Boolean(loginUsername && loginPass && (view === "login" || loginPass === loginPassConfirm));
+	const canUpload = Boolean(username && publicKeyPem && privateKeyPem);
+	const isAuthed = Boolean(authToken);
 
-	useEffect(() => {
-		if (!encryptedBlob) return;
+	useLayoutEffect(updateNavHighlight, [tab, pressedTab, isAuthed]);
+
+	const encryptedFileName = useMemo(() => {
+		if (!encryptedBlob) return "";
+		const md5Hash = SparkMD5.ArrayBuffer.hash(
+			encryptedBlob.buffer.slice(encryptedBlob.byteOffset, encryptedBlob.byteOffset + encryptedBlob.byteLength) as ArrayBuffer
+		);
+		return `secure_file_${md5Hash.substring(0, 6)}.yas`;
+	}, [encryptedBlob]);
+
+	function triggerEncryptedBlobDownload(data: Uint8Array, fileName: string) {
 		const blob = new Blob(
-			[encryptedBlob.buffer.slice(encryptedBlob.byteOffset, encryptedBlob.byteOffset + encryptedBlob.byteLength) as ArrayBuffer],
+			[data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer],
 			{ type: "application/octet-stream" }
 		);
 		const url = URL.createObjectURL(blob);
 		const link = document.createElement("a");
 		link.href = url;
-
-		const md5Hash = SparkMD5.ArrayBuffer.hash(encryptedBlob.buffer.slice(encryptedBlob.byteOffset, encryptedBlob.byteOffset + encryptedBlob.byteLength) as ArrayBuffer);
-		link.download = `secure_file_${md5Hash.substring(0, 6)}.yas`;
-
+		link.download = fileName;
 		link.click();
 		URL.revokeObjectURL(url);
-	}, [encryptedBlob]);
+	}
 
-	const canLogin = Boolean(loginUsername && loginPass && (view === "login" || loginPass === loginPassConfirm));
-	const canUpload = Boolean(username && publicKeyPem && privateKeyPem);
-	const isAuthed = Boolean(authToken);
+	useEffect(() => {
+		if (!encryptedBlob || !encryptedFileName) return;
+		triggerEncryptedBlobDownload(encryptedBlob, encryptedFileName);
+	}, [encryptedBlob, encryptedFileName]);
 
 	useEffect(() => {
 		if (authToken) {
@@ -330,12 +360,11 @@ const App = () => {
 	}
 
 	useEffect(() => {
+		setWebauthnAvailable(isWebAuthnAvailable());
 		if (!authToken) {
-			setWebauthnAvailable(false);
 			setPasskeys([]);
 			return;
 		}
-		setWebauthnAvailable(isWebAuthnAvailable());
 		void refreshPasskeys(authToken);
 	}, [authToken]);
 
@@ -398,6 +427,13 @@ const App = () => {
 
 	/* ─── Handlers ─── */
 
+	function replaceR0Secret(next: Uint8Array | null) {
+		if (r0Secret && r0Secret !== next) {
+			r0Secret.fill(0);
+		}
+		setR0Secret(next);
+	}
+
 	async function handleLogin(e: React.FormEvent) {
 		e.preventDefault();
 		if (!canLogin) return;
@@ -405,13 +441,55 @@ const App = () => {
 		setError(null);
 		setStatus(null);
 		try {
-			const result = await loginApi(loginUsername, loginPass);
-			const r0 = await deriveDeterministicR0(loginPass, result.r0Salt);
-			setR0Secret(r0);
+			const { authSalt } = await getLoginParams(loginUsername);
+			const authVerifier = await deriveAccountAuthVerifier(loginPass, authSalt);
+			const result = await loginApi(loginUsername, authVerifier);
+			if (result.hasMasterKeyPasskey) {
+				const r0 = await deriveDeterministicR0(loginPass, result.r0Salt);
+				replaceR0Secret(r0);
+			} else {
+				replaceR0Secret(null);
+			}
 			setAuthToken(result.token);
 			setAuthUsername(result.user.username);
 		} catch (err) {
 			const msg = (err as Error).message || "로그인에 실패했습니다";
+			setError(msg);
+			toast.error(msg);
+		} finally {
+			setLoginBusy(false);
+		}
+	}
+
+	async function handlePasskeyLogin() {
+		if (!webauthnAvailable) {
+			toast.error("현재 브라우저에서 패스키(WebAuthn)를 사용할 수 없습니다.");
+			return;
+		}
+		setLoginBusy(true);
+		setError(null);
+		setStatus(null);
+		try {
+			const { challengeId, options } = await getWebAuthnLoginOptions();
+			const assertion = await authenticateWithWebAuthn({
+				challenge: options.challenge,
+				rpId: options.rpId,
+				allowCredentials: options.allowCredentials || [],
+				timeout: options.timeout,
+				userVerification: options.userVerification,
+			});
+			const result = await verifyWebAuthnLogin(
+				challengeId,
+				assertion.credentialId,
+				assertion.clientDataJSON,
+				assertion.authenticatorData,
+				assertion.signature
+			);
+			setAuthToken(result.token);
+			setAuthUsername(result.user.username);
+			toast.success(`${result.user.username}님으로 로그인되었습니다`);
+		} catch (err) {
+			const msg = (err as Error).message || "패스키 로그인에 실패했습니다";
 			setError(msg);
 			toast.error(msg);
 		} finally {
@@ -427,14 +505,20 @@ const App = () => {
 			toast.error(USERNAME_RULE_MESSAGE);
 			return;
 		}
+		const pwError = validatePasswordStrength(loginPass);
+		if (pwError) {
+			setError(pwError);
+			toast.error(pwError);
+			return;
+		}
 		setLoginBusy(true);
 		setError(null);
 		setStatus(null);
 		try {
-			await signup(loginUsername, loginPass);
-			const result = await loginApi(loginUsername, loginPass);
-			const r0 = await deriveDeterministicR0(loginPass, result.r0Salt);
-			setR0Secret(r0);
+			const authSalt = generateRandomAuthSalt();
+			const authVerifier = await deriveAccountAuthVerifier(loginPass, authSalt);
+			await signup(loginUsername, authSalt, authVerifier);
+			const result = await loginApi(loginUsername, authVerifier);
 			setAuthToken(result.token);
 			setAuthUsername(result.user.username);
 		} catch (err) {
@@ -449,14 +533,13 @@ const App = () => {
 	function handleSignOut() {
 		setAuthToken(null);
 		setAuthUsername(null);
-		if (r0Secret) {
-			r0Secret.fill(0);
-		}
-		setR0Secret(null);
+		replaceR0Secret(null);
 		setPasskeys([]);
 		setPrivateKeyPem("");
 		setTabDirection("none");
+		setLoginUsername("");
 		setLoginPass("");
+		setLoginPassConfirm("");
 		setUsername("");
 		setStoredAccount(null);
 		setShowKeySection(true);
@@ -491,6 +574,7 @@ const App = () => {
 		setDecryptedResult(null);
 		setCopySecretStatus("idle");
 		setDecryptStep(1);
+		setTab("keys");
 		setView("landing");
 	}
 
@@ -652,6 +736,8 @@ const App = () => {
 		description?: string;
 		inputLabel?: string;
 		inputPlaceholder?: string;
+		inputOptional?: boolean;
+		hideSecretInput?: boolean;
 		confirmLabel?: string;
 		danger?: boolean;
 		extraInputLabel?: string;
@@ -668,6 +754,8 @@ const App = () => {
 				description: options.description,
 				inputLabel: options.inputLabel ?? "마스터키",
 				inputPlaceholder: options.inputPlaceholder ?? "마스터키 입력...",
+				inputOptional: options.inputOptional ?? false,
+				hideSecretInput: options.hideSecretInput ?? false,
 				confirmLabel: options.confirmLabel ?? "확인",
 				danger: options.danger ?? false,
 				extraInputLabel: options.extraInputLabel,
@@ -682,13 +770,11 @@ const App = () => {
 	async function requestMasterKeyPassphraseCreation(
 		title = "마스터키 설정"
 	): Promise<string | null> {
-		setIsGeneratingPassphrase(true);
-		setPassphraseInput("");
+		setIsGeneratingPassphrase(false);
+		setPassphraseInput(generateRandomMasterKey(32));
 		setPassphraseCopyStatus("idle");
 
-		const initialPromise = fetchDictionaryPassphrase();
-
-		const modalPromise = new Promise<{ secret: string; extra?: string } | null>((resolve) => {
+		const res = await new Promise<{ secret: string; extra?: string } | null>((resolve) => {
 			setPassphrasePrompt({
 				isOpen: true,
 				title,
@@ -698,31 +784,12 @@ const App = () => {
 			});
 		});
 
-		try {
-			const phrase = await initialPromise;
-			setPassphraseInput(phrase);
-		} catch (e) {
-			console.error("Failed to set initial master key", e);
-		} finally {
-			setIsGeneratingPassphrase(false);
-		}
-
-		const res = await modalPromise;
 		return res?.secret ?? null;
 	}
 
-	async function handleRegeneratePassphrase() {
-		setIsGeneratingPassphrase(true);
+	function handleRegeneratePassphrase() {
 		setPassphraseCopyStatus("idle");
-		try {
-			const phrase = await fetchDictionaryPassphrase();
-			setPassphraseInput(phrase);
-		} catch (err) {
-			console.error(err);
-			toast.error("마스터키 생성에 실패했습니다");
-		} finally {
-			setIsGeneratingPassphrase(false);
-		}
+		setPassphraseInput(generateRandomMasterKey(32));
 	}
 
 	async function handleCopyPassphrase() {
@@ -778,9 +845,11 @@ const App = () => {
 		if (!pass) {
 			throw new Error("계정 비밀번호가 입력되지 않았습니다.");
 		}
-		const verifyRes = await verifyPassword(authToken, pass);
+		const { authSalt } = await getLoginParams(authUsername);
+		const authVerifier = await deriveAccountAuthVerifier(pass, authSalt);
+		const verifyRes = await verifyPassword(authToken, authVerifier);
 		const derived = await deriveDeterministicR0(pass, verifyRes.r0Salt);
-		setR0Secret(derived);
+		replaceR0Secret(derived);
 		return derived;
 	}
 
@@ -802,6 +871,7 @@ const App = () => {
 			});
 			const verifyRes = await verifyWebAuthnAuthentication(
 				authToken,
+				optionsResp.challengeId,
 				assertion.credentialId,
 				assertion.clientDataJSON,
 				assertion.authenticatorData,
@@ -890,44 +960,61 @@ const App = () => {
 
 	async function handleAddPasskey() {
 		if (!authToken || !isAuthed) return;
-		if (!hasStoredPrivateKey) {
-			toast.error("먼저 공개키와 개인키를 생성하여 저장해주세요.");
-			return;
-		}
 		if (!webauthnAvailable) {
 			toast.error("현재 브라우저에서 패스키(WebAuthn)를 사용할 수 없습니다.");
 			return;
 		}
 		try {
-			const r0 = await ensureR0Secret();
 			const defaultName = `패스키 ${passkeys.length + 1}`;
-			const modalRes = await requestSecretModal({
-				title: "패스키 추가",
-				extraInputLabel: "패스키 이름",
-				extraInputPlaceholder: "예: MacBook, iPhone, YubiKey...",
-				extraInputDefault: defaultName,
-				inputLabel: "마스터키",
-				inputPlaceholder: "마스터키 입력...",
-				confirmLabel: "패스키 등록",
-			});
-			if (!modalRes || !modalRes.secret) return;
+			const modalRes = await requestSecretModal(
+				hasStoredPrivateKey
+					? {
+							title: "패스키 추가",
+							description: "마스터키를 함께 입력하면 로그인뿐만 아니라 개인키 잠금 해제에도 사용할 수 있습니다. 비워두면 로그인 전용 패스키로 등록됩니다.",
+							extraInputLabel: "패스키 이름",
+							extraInputPlaceholder: "예: MacBook, iPhone, YubiKey...",
+							extraInputDefault: defaultName,
+							inputLabel: "마스터키 (선택)",
+							inputPlaceholder: "개인키 잠금 해제도 연동하려면 마스터키 입력...",
+							inputOptional: true,
+							confirmLabel: "패스키 등록",
+						}
+					: {
+							title: "로그인용 패스키 추가",
+							description: "아이디·비밀번호 없이 계정 로그인에 사용할 패스키를 등록합니다. 나중에 키를 생성한 뒤 개인키 잠금 해제용 패스키를 추가로 등록할 수 있습니다.",
+							extraInputLabel: "패스키 이름",
+							extraInputPlaceholder: "예: MacBook, iPhone, YubiKey...",
+							extraInputDefault: defaultName,
+							hideSecretInput: true,
+							confirmLabel: "패스키 등록",
+						}
+			);
+			if (!modalRes) return;
 
-			const masterKey = modalRes.secret;
+			const masterKey = modalRes.secret.trim();
 			const passkeyName = (modalRes.extra || "").trim() || defaultName;
+			const bindMasterKey = Boolean(hasStoredPrivateKey && masterKey);
 
 			setPasskeysBusy(true);
 			setWebauthnAuthBusy(true);
 
-			// 입력한 마스터키가 저장된 개인키와 일치하는지 먼저 검증
-			const vault = await getMyPrivateKeyVault(authToken);
-			try {
-				await decryptStoredPrivateKeyClient(
-					vault.encryptedPrivateKey,
-					vault.kdf,
-					{ passphrase: masterKey }
-				);
-			} catch {
-				throw new Error("마스터키가 일치하지 않습니다.");
+			if (bindMasterKey) {
+				// 입력한 마스터키가 저장된 개인키와 일치하는지 먼저 검증
+				const vault = await getMyPrivateKeyVault(authToken);
+				try {
+					await decryptStoredPrivateKeyClient(
+						vault.encryptedPrivateKey,
+						vault.kdf,
+						{ passphrase: masterKey }
+					);
+				} catch {
+					throw new Error("마스터키가 일치하지 않습니다.");
+				}
+			}
+
+			let r0: Uint8Array | undefined;
+			if (bindMasterKey) {
+				r0 = await ensureR0Secret();
 			}
 
 			const optionsResp = await getWebAuthnRegisterOptions(authToken);
@@ -943,12 +1030,11 @@ const App = () => {
 				prfInput: r0,
 			});
 
-			let prfOutput = registration.prfOutput;
-
-			if (!prfOutput && registration.prfEnabled) {
-				// 일부 플랫폼 인증기는 create() 시점에 prf.enabled만 반환하고 get() 시점에 결정적난수값i를 반환함
+			if (!bindMasterKey) {
+				// 로그인 전용 패스키 등록 (PRF 미사용)
 				await verifyWebAuthnRegistration(
 					authToken,
+					optionsResp.challengeId,
 					registration.credentialId,
 					registration.publicKey,
 					registration.counter,
@@ -956,55 +1042,78 @@ const App = () => {
 					registration.transports,
 					passkeyName
 				);
-				try {
-					const authOpts = await getWebAuthnAuthenticateOptions(authToken, registration.credentialId);
-					const assertion = await authenticateWithWebAuthn({
-						challenge: authOpts.options.challenge,
-						allowCredentials: authOpts.options.allowCredentials || [],
-						timeout: authOpts.options.timeout,
-						userVerification: authOpts.options.userVerification,
-						prfInput: r0,
-					});
-					await verifyWebAuthnAuthentication(
+			} else {
+				let prfOutput = registration.prfOutput;
+
+				if (!prfOutput && registration.prfEnabled) {
+					// 일부 플랫폼 인증기는 create() 시점에 prf.enabled만 반환하고 get() 시점에 결정적난수값i를 반환함
+					await verifyWebAuthnRegistration(
 						authToken,
-						assertion.credentialId,
-						assertion.clientDataJSON,
-						assertion.authenticatorData,
-						assertion.signature
+						optionsResp.challengeId,
+						registration.credentialId,
+						registration.publicKey,
+						registration.counter,
+						registration.clientDataJSON,
+						registration.transports,
+						passkeyName
 					);
-					prfOutput = assertion.prfOutput;
+					try {
+						const authOpts = await getWebAuthnAuthenticateOptions(authToken, registration.credentialId);
+						const assertion = await authenticateWithWebAuthn({
+							challenge: authOpts.options.challenge,
+							allowCredentials: authOpts.options.allowCredentials || [],
+							timeout: authOpts.options.timeout,
+							userVerification: authOpts.options.userVerification,
+							prfInput: r0,
+						});
+						await verifyWebAuthnAuthentication(
+							authToken,
+							authOpts.challengeId,
+							assertion.credentialId,
+							assertion.clientDataJSON,
+							assertion.authenticatorData,
+							assertion.signature
+						);
+						prfOutput = assertion.prfOutput;
+						const wrappedMasterKey = await encryptMasterKeyWithPasskey(
+							masterKey,
+							r0!,
+							prfOutput
+						);
+						await updateWebAuthnCredentialMasterKey(authToken, registration.credentialId, wrappedMasterKey);
+					} catch (innerErr) {
+						// PRF 평가 실패 또는 취소 시 불완전한 패스키 즉시 롤백 삭제
+						await deleteWebAuthnCredential(authToken, registration.credentialId).catch(() => {});
+						throw innerErr;
+					}
+				} else {
 					const wrappedMasterKey = await encryptMasterKeyWithPasskey(
 						masterKey,
-						r0,
+						r0!,
 						prfOutput
 					);
-					await updateWebAuthnCredentialMasterKey(authToken, registration.credentialId, wrappedMasterKey);
-				} catch (innerErr) {
-					// PRF 평가 실패 또는 취소 시 불완전한 패스키 즉시 롤백 삭제
-					await deleteWebAuthnCredential(authToken, registration.credentialId).catch(() => {});
-					throw innerErr;
+					await verifyWebAuthnRegistration(
+						authToken,
+						optionsResp.challengeId,
+						registration.credentialId,
+						registration.publicKey,
+						registration.counter,
+						registration.clientDataJSON,
+						registration.transports,
+						passkeyName,
+						wrappedMasterKey
+					);
 				}
-			} else {
-				const wrappedMasterKey = await encryptMasterKeyWithPasskey(
-					masterKey,
-					r0,
-					prfOutput
-				);
-				await verifyWebAuthnRegistration(
-					authToken,
-					registration.credentialId,
-					registration.publicKey,
-					registration.counter,
-					registration.clientDataJSON,
-					registration.transports,
-					passkeyName,
-					wrappedMasterKey
-				);
 			}
 
 			await refreshPasskeys(authToken);
 			toast.success(`'${passkeyName}' 패스키가 등록되었습니다`);
 		} catch (err) {
+			if ((err as Error).message === "TOKEN_EXPIRED") {
+				handleSignOut();
+				toast.error("세션이 만료되었습니다. 다시 로그인해주세요.");
+				return;
+			}
 			console.error(err);
 			toast.error((err as Error).message || "패스키 등록에 실패했습니다");
 		} finally {
@@ -1022,6 +1131,11 @@ const App = () => {
 			await refreshPasskeys(authToken);
 			toast.success("패스키가 삭제되었습니다");
 		} catch (err) {
+			if ((err as Error).message === "TOKEN_EXPIRED") {
+				handleSignOut();
+				toast.error("세션이 만료되었습니다. 다시 로그인해주세요.");
+				return;
+			}
 			console.error(err);
 			toast.error((err as Error).message || "패스키 삭제에 실패했습니다");
 		} finally {
@@ -1030,7 +1144,7 @@ const App = () => {
 	}
 
 	async function handleDeleteAccount() {
-		if (!authToken) return;
+		if (!authToken || !authUsername) return;
 		const password = await requestAccountPassword(
 			"계정 탈퇴",
 			"계정을 탈퇴하면 모든 데이터가 즉시 영구 삭제되며 복구할 수 없습니다.",
@@ -1040,7 +1154,9 @@ const App = () => {
 		if (!password) return;
 		setBusy(true);
 		try {
-			await deleteAccount(authToken, password);
+			const { authSalt } = await getLoginParams(authUsername);
+			const authVerifier = await deriveAccountAuthVerifier(password, authSalt);
+			await deleteAccount(authToken, authVerifier);
 			handleSignOut();
 			toast.success("계정 탈퇴가 완료되었습니다");
 		} catch (err) {
@@ -1052,6 +1168,16 @@ const App = () => {
 	}
 
 	/* ─── Key generation ─── */
+
+	function toastApiError(err: unknown, fallback: string) {
+		const msg = (err as Error)?.message || fallback;
+		if (msg === "TOKEN_EXPIRED") {
+			handleSignOut();
+			toast.error("세션이 만료되었습니다. 다시 로그인해주세요.");
+			return;
+		}
+		toast.error(msg);
+	}
 
 	async function handleGenerateKeys(): Promise<boolean> {
 		setError(null);
@@ -1081,7 +1207,7 @@ const App = () => {
 			return true;
 		} catch (err) {
 			console.error(err);
-			toast.error((err as Error).message || "키 쌍 생성에 실패했습니다");
+			toastApiError(err, "키 쌍 생성에 실패했습니다");
 			return false;
 		} finally {
 			setBusy(false);
@@ -1131,7 +1257,7 @@ const App = () => {
 			return true;
 		} catch (err) {
 			console.error(err);
-			toast.error((err as Error).message || "키 등록에 실패했습니다");
+			toastApiError(err, "키 등록에 실패했습니다");
 			return false;
 		} finally {
 			setBusy(false);
@@ -1162,7 +1288,7 @@ const App = () => {
 			setCopyPrivateStatus("idle");
 		} catch (err) {
 			console.error(err);
-			toast.error((err as Error).message || "업로드에 실패했습니다");
+			toastApiError(err, "업로드에 실패했습니다");
 		} finally {
 			setBusy(false);
 		}
@@ -1194,7 +1320,7 @@ const App = () => {
 			toast.success("키가 새로 생성되어 안전하게 저장되었습니다");
 		} catch (err) {
 			console.error(err);
-			toast.error((err as Error).message || "키 재생성에 실패했습니다");
+			toastApiError(err, "키 재생성에 실패했습니다");
 		} finally {
 			setBusy(false);
 		}
@@ -1208,7 +1334,7 @@ const App = () => {
 			await unlockStoredPrivateKey("passkey");
 			toast.success("패스키 인증 완료");
 		} catch (err) {
-			toast.error((err as Error).message || "패스키 인증 실패");
+			toastApiError(err, "패스키 인증 실패");
 		} finally {
 			setBusy(false);
 		}
@@ -1220,7 +1346,7 @@ const App = () => {
 			await unlockStoredPrivateKey("masterkey");
 			toast.success("마스터키 인증 완료");
 		} catch (err) {
-			toast.error((err as Error).message || "마스터키 인증 실패");
+			toastApiError(err, "마스터키 인증 실패");
 		} finally {
 			setBusy(false);
 		}
@@ -1243,7 +1369,7 @@ const App = () => {
 			setEncryptSignWithKey(true);
 			toast.success("개인키 서명 인증이 완료되었습니다");
 		} catch (err) {
-			toast.error((err as Error).message || "개인키 잠금 해제 실패");
+			toastApiError(err, "개인키 잠금 해제 실패");
 			setEncryptSignWithKey(false);
 		}
 	}
@@ -1461,7 +1587,7 @@ const App = () => {
 			);
 		} catch (err) {
 			console.error(err);
-			toast.error((err as Error).message || "암호화에 실패했습니다");
+			toastApiError(err, "암호화에 실패했습니다");
 			setEncryptedBlob(null);
 		} finally {
 			setEncryptBusy(false);
@@ -1469,17 +1595,8 @@ const App = () => {
 	}
 
 	function handleDownloadEncryptedBlob() {
-		if (!encryptedBlob) return;
-		const blob = new Blob([encryptedBlob.buffer.slice(encryptedBlob.byteOffset, encryptedBlob.byteOffset + encryptedBlob.byteLength) as ArrayBuffer], { type: "application/octet-stream" });
-		const url = URL.createObjectURL(blob);
-		const link = document.createElement("a");
-		link.href = url;
-
-		const md5Hash = SparkMD5.ArrayBuffer.hash(encryptedBlob.buffer.slice(encryptedBlob.byteOffset, encryptedBlob.byteOffset + encryptedBlob.byteLength) as ArrayBuffer);
-		link.download = `secure_file_${md5Hash.substring(0, 6)}.yas`;
-
-		link.click();
-		URL.revokeObjectURL(url);
+		if (!encryptedBlob || !encryptedFileName) return;
+		triggerEncryptedBlobDownload(encryptedBlob, encryptedFileName);
 	}
 
 	async function handleCopyEncryptedBase64() {
@@ -1539,7 +1656,7 @@ const App = () => {
 			}
 		} catch (err) {
 			console.error(err);
-			toast.error((err as Error).message || "복호화에 실패했습니다");
+			toastApiError(err, "복호화에 실패했습니다");
 			setDecryptedResult(null);
 		} finally {
 			setDecryptBusy(false);
@@ -1590,6 +1707,18 @@ const App = () => {
 									{loginBusy ? "로그인 중..." : "로그인"}
 								</button>
 							</form>
+							{webauthnAvailable && (
+								<div style={{ marginTop: 12 }}>
+									<button
+										type="button"
+										className="btn btn-secondary btn-full"
+										onClick={handlePasskeyLogin}
+										disabled={loginBusy}
+									>
+										🔐 패스키로 로그인
+									</button>
+								</div>
+							)}
 							<p className="auth-hint">
 								<button onClick={() => { setView("landing"); setError(null); }}>← 돌아가기</button>
 							</p>
@@ -1728,7 +1857,7 @@ const App = () => {
 			await unlockStoredPrivateKey("passkey");
 			toast.success("패스키 인증 완료");
 		} catch (err) {
-			toast.error((err as Error).message || "패스키 인증에 실패했습니다");
+			toastApiError(err, "패스키 인증에 실패했습니다");
 		} finally {
 			setBusy(false);
 		}
@@ -1741,7 +1870,7 @@ const App = () => {
 			await unlockStoredPrivateKey("masterkey");
 			toast.success("마스터키 인증 완료");
 		} catch (err) {
-			toast.error((err as Error).message || "마스터키 인증에 실패했습니다");
+			toastApiError(err, "마스터키 인증에 실패했습니다");
 		} finally {
 			setBusy(false);
 		}
@@ -1787,11 +1916,6 @@ const App = () => {
 
 	function renderEncryptTab() {
 		if (encryptedBlob) {
-			const md5Hash = SparkMD5.ArrayBuffer.hash(
-				encryptedBlob.buffer.slice(encryptedBlob.byteOffset, encryptedBlob.byteOffset + encryptedBlob.byteLength) as ArrayBuffer
-			);
-			const generatedFileName = `secure_file_${md5Hash.substring(0, 6)}.yas`;
-
 			return (
 				<>
 					<h2 className="section-title">암호화 완료</h2>
@@ -1808,7 +1932,7 @@ const App = () => {
 						</div>
 						<div className="result-row">
 							<span className="result-label">파일명</span>
-							<span className="result-value">{generatedFileName}</span>
+							<span className="result-value">{encryptedFileName}</span>
 						</div>
 					</div>
 
@@ -2491,7 +2615,7 @@ const App = () => {
 							onSubmit={(e) => {
 								e.preventDefault();
 								const pass = passphraseInput.trim();
-								if (!pass) return;
+								if (!pass && !passphrasePrompt.inputOptional && !passphrasePrompt.hideSecretInput) return;
 								passphrasePrompt.resolve({
 									secret: pass,
 									extra: passphraseExtraInput.trim() || undefined,
@@ -2605,42 +2729,45 @@ const App = () => {
 												value={passphraseExtraInput}
 												onChange={(e) => setPassphraseExtraInput(e.target.value)}
 												placeholder={passphrasePrompt.extraInputPlaceholder || ""}
+												autoFocus={Boolean(passphrasePrompt.hideSecretInput)}
 											/>
 										</div>
 									)}
-									<div className="form-group mb-3">
-										<label className="form-label">{passphrasePrompt.inputLabel || "마스터키"}</label>
-										<div style={{ position: "relative" }}>
-											<input
-												type={showMaskedPassword ? "text" : "password"}
-												value={passphraseInput}
-												onChange={(e) => setPassphraseInput(e.target.value)}
-												placeholder={passphrasePrompt.inputPlaceholder || "마스터키 입력..."}
-												autoFocus
-												required
-												style={{ paddingRight: 48 }}
-											/>
-											<button
-												type="button"
-												onClick={() => setShowMaskedPassword(!showMaskedPassword)}
-												style={{
-													position: "absolute",
-													right: 8,
-													top: "50%",
-													transform: "translateY(-50%)",
-													background: "none",
-													border: "none",
-													color: "var(--text-muted)",
-													cursor: "pointer",
-													fontSize: 12,
-													padding: "4px 8px",
-												}}
-												tabIndex={-1}
-											>
-												{showMaskedPassword ? "숨김" : "표시"}
-											</button>
+									{!passphrasePrompt.hideSecretInput && (
+										<div className="form-group mb-3">
+											<label className="form-label">{passphrasePrompt.inputLabel || "마스터키"}</label>
+											<div style={{ position: "relative" }}>
+												<input
+													type={showMaskedPassword ? "text" : "password"}
+													value={passphraseInput}
+													onChange={(e) => setPassphraseInput(e.target.value)}
+													placeholder={passphrasePrompt.inputPlaceholder || "마스터키 입력..."}
+													autoFocus={!passphrasePrompt.extraInputLabel}
+													required={!passphrasePrompt.inputOptional}
+													style={{ paddingRight: 48 }}
+												/>
+												<button
+													type="button"
+													onClick={() => setShowMaskedPassword(!showMaskedPassword)}
+													style={{
+														position: "absolute",
+														right: 8,
+														top: "50%",
+														transform: "translateY(-50%)",
+														background: "none",
+														border: "none",
+														color: "var(--text-muted)",
+														cursor: "pointer",
+														fontSize: 12,
+														padding: "4px 8px",
+													}}
+													tabIndex={-1}
+												>
+													{showMaskedPassword ? "숨김" : "표시"}
+												</button>
+											</div>
 										</div>
-									</div>
+									)}
 									<div className="modal-footer">
 										<button
 											type="button"
@@ -2656,7 +2783,7 @@ const App = () => {
 											type="submit"
 											className={`btn ${passphrasePrompt.danger ? "btn-danger" : "btn-primary"}`}
 											style={passphrasePrompt.danger ? { color: "#ef4444" } : undefined}
-											disabled={!passphraseInput.trim()}
+											disabled={!passphraseInput.trim() && !passphrasePrompt.inputOptional && !passphrasePrompt.hideSecretInput}
 										>
 											{passphrasePrompt.confirmLabel || "확인"}
 										</button>

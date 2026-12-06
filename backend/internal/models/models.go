@@ -20,6 +20,7 @@ type WrappedMasterKey struct {
 
 type WebAuthnCredential struct {
 	ID                 string            `json:"id"`
+	UserID             string            `json:"-"`
 	Name               string            `json:"name,omitempty"`
 	PublicKey          string            `json:"publicKey"`
 	Counter            int               `json:"counter"`
@@ -28,15 +29,22 @@ type WebAuthnCredential struct {
 	CreatedAt          time.Time         `json:"createdAt"`
 }
 
+type WebAuthnChallenge struct {
+	ID        string    `json:"id"`
+	Challenge string    `json:"challenge"`
+	UserID    string    `json:"userId,omitempty"`
+	Purpose   string    `json:"purpose"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
 type User struct {
-	ID                  string               `json:"id"`
-	Username            string               `json:"username"`
-	PasswordHash        string               `json:"-"`
-	R0Salt              string               `json:"r0Salt,omitempty"`
-	WebAuthnCredentials []WebAuthnCredential `json:"webauthnCredentials,omitempty"`
-	WebAuthnChallenge   string               `json:"-"`
-	CreatedAt           time.Time            `json:"createdAt"`
-	UpdatedAt           time.Time            `json:"updatedAt"`
+	ID           string    `json:"id"`
+	Username     string    `json:"username"`
+	PasswordHash string    `json:"-"`
+	AuthSalt     string    `json:"-"`
+	R0Salt       string    `json:"r0Salt,omitempty"`
+	CreatedAt    time.Time `json:"createdAt"`
+	UpdatedAt    time.Time `json:"updatedAt"`
 }
 
 type EncryptedPrivateKey struct {

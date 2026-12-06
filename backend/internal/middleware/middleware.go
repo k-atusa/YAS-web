@@ -5,10 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"yas-web-backend/internal/config"
+	"yas-web-backend/internal/db"
 
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -46,16 +52,36 @@ func SecurityHeaders(next http.Handler) http.Handler {
 	})
 }
 
-// Cors handles cross-origin requests for local development (e.g. Vite on 5173 -> API on 4000)
-// and answers preflight OPTIONS requests cleanly.
+func isAllowedOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return false
+	}
+	if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	host := u.Hostname()
+	if config.App.Domain != "" && config.App.Domain != "localhost" {
+		return strings.EqualFold(host, config.App.Domain)
+	}
+	return host == "localhost" || host == "127.0.0.1"
+}
+
+// Cors allows only origins matching the configured DOMAIN (or localhost/127.0.0.1 in local dev).
 func Cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
 		if origin != "" {
-			w.Header().Set("Access-Control-Allow-Origin", origin)
-			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token")
-			w.Header().Set("Access-Control-Allow-Credentials", "true")
+			w.Header().Add("Vary", "Origin")
+			if isAllowedOrigin(origin) {
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Accept, Authorization, Content-Type, X-CSRF-Token, X-Verification-Token")
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+			} else if r.Method == http.MethodOptions {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
 		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(http.StatusNoContent)
@@ -63,6 +89,66 @@ func Cors(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+type rateBucket struct {
+	count   int
+	resetAt time.Time
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return host
+	}
+	if r.RemoteAddr != "" {
+		return r.RemoteAddr
+	}
+	return "unknown"
+}
+
+// RateLimit enforces an in-memory per-IP fixed-window request limit.
+func RateLimit(maxRequests int, window time.Duration) func(http.Handler) http.Handler {
+	var mu sync.Mutex
+	buckets := make(map[string]*rateBucket)
+
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ip := clientIP(r)
+			now := time.Now()
+
+			mu.Lock()
+			if len(buckets) > 1024 {
+				for k, b := range buckets {
+					if now.After(b.resetAt) {
+						delete(buckets, k)
+					}
+				}
+			}
+
+			b, ok := buckets[ip]
+			if !ok || now.After(b.resetAt) {
+				b = &rateBucket{count: 0, resetAt: now.Add(window)}
+				buckets[ip] = b
+			}
+			if b.count >= maxRequests {
+				retryAfter := int(time.Until(b.resetAt).Seconds()) + 1
+				if retryAfter < 1 {
+					retryAfter = 1
+				}
+				mu.Unlock()
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+				WriteJSON(w, http.StatusTooManyRequests, map[string]string{
+					"message": "요청이 너무 많습니다. 잠시 후 다시 시도해주세요",
+				})
+				return
+			}
+			b.count++
+			mu.Unlock()
+
+			next.ServeHTTP(w, r)
+		})
+	}
 }
 
 func MaxBodyBytes(maxBytes int64) func(http.Handler) http.Handler {
@@ -106,6 +192,17 @@ func RequireAuth(next http.Handler) http.Handler {
 
 		sub, _ := claims["sub"].(string)
 		username, _ := claims["username"].(string)
+		if sub == "" || username == "" {
+			WriteJSON(w, http.StatusUnauthorized, map[string]string{"message": "Invalid token"})
+			return
+		}
+
+		user, err := db.GetUserByID(sub)
+		if err != nil || user.Username != username {
+			log.Printf("[requireAuth] Token subject no longer valid: sub=%s", sub)
+			WriteJSON(w, http.StatusUnauthorized, map[string]string{"message": "Unauthorized"})
+			return
+		}
 
 		log.Printf("[requireAuth] Token verified successfully, sub: %s", sub)
 		ctx := context.WithValue(r.Context(), userContextKey, &AuthPayload{

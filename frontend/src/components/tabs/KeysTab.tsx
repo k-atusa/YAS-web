@@ -112,7 +112,7 @@ export const KeysTab = ({
 												color: pk.hasMasterKey ? "var(--success, #22c55e)" : "var(--text-muted)",
 											}}
 										>
-											{pk.hasMasterKey ? "연동됨" : "미연동"}
+											{pk.hasMasterKey ? "로그인 + 키 해제" : "로그인 전용"}
 										</span>
 									</div>
 								</div>

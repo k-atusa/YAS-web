@@ -59,11 +59,14 @@ func validateAccountPayload(p models.AccountPayload) error {
 	if err := validateUsername(p.Username); err != nil {
 		return err
 	}
-	if len(p.PublicKey) < 1 {
-		return errors.New("publicKey is required")
+	if len(p.PublicKey) < 1 || len(p.PublicKey) > 32768 {
+		return errors.New("publicKey must be 1..32768 characters")
 	}
-	if p.EncryptedPrivateKey.CipherText == "" || !isBase64(p.EncryptedPrivateKey.CipherText) {
-		return errors.New("cipherText must be base64")
+	if p.EncryptedPrivateKey.CipherText == "" || len(p.EncryptedPrivateKey.CipherText) > 65536 || !isBase64(p.EncryptedPrivateKey.CipherText) {
+		return errors.New("cipherText must be valid base64 (<= 65536 characters)")
+	}
+	if len(p.Notes) > 2000 {
+		return errors.New("notes must be <= 2000 characters")
 	}
 	if p.EncryptedPrivateKey.IV == "" || !isBase64(p.EncryptedPrivateKey.IV) || !isBase64Length(p.EncryptedPrivateKey.IV, 12) {
 		return errors.New("iv must be base64 12-byte (AES-GCM)")

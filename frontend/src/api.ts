@@ -20,11 +20,30 @@ async function apiFetch(input: RequestInfo | URL, init?: RequestInit): Promise<R
   }
 }
 
-export async function signup(username: string, password: string): Promise<{ id: string; username: string }> {
+export async function getLoginParams(username: string): Promise<{ authSalt: string }> {
+  const response = await apiFetch(`${API_BASE}/auth/login-params`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ username }),
+  });
+
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.message || "로그인 인증 정보를 불러오지 못했습니다");
+  }
+
+  return response.json();
+}
+
+export async function signup(
+  username: string,
+  authSalt: string,
+  authVerifier: string
+): Promise<{ id: string; username: string }> {
   const response = await apiFetch(`${API_BASE}/auth/signup`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ username, authSalt, authVerifier }),
   });
 
   if (!response.ok) {
@@ -37,12 +56,18 @@ export async function signup(username: string, password: string): Promise<{ id: 
 
 export async function login(
   username: string,
-  password: string
-): Promise<{ token: string; user: { id: string; username: string }; r0Salt: string; hasPasskey?: boolean }> {
+  authVerifier: string
+): Promise<{
+  token: string;
+  user: { id: string; username: string };
+  r0Salt: string;
+  hasPasskey?: boolean;
+  hasMasterKeyPasskey?: boolean;
+}> {
   const response = await apiFetch(`${API_BASE}/auth/login`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify({ username, authVerifier }),
   });
 
   if (!response.ok) {
@@ -62,6 +87,10 @@ export async function saveAccount(payload: AccountPayload, token?: string): Prom
     },
     body: JSON.stringify(payload),
   });
+
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
@@ -86,7 +115,7 @@ export async function getAccountByUsername(username: string): Promise<AccountRec
 
 export async function verifyPassword(
   token: string,
-  password: string
+  authVerifier: string
 ): Promise<{ token: string; expiresAt: string; r0Salt: string; verified: boolean }> {
   const response = await apiFetch(`${API_BASE}/auth/verify-password`, {
     method: "POST",
@@ -94,7 +123,7 @@ export async function verifyPassword(
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ authVerifier }),
   });
 
   if (!response.ok) {
@@ -105,14 +134,14 @@ export async function verifyPassword(
   return response.json();
 }
 
-export async function deleteAccount(token: string, password: string): Promise<void> {
+export async function deleteAccount(token: string, authVerifier: string): Promise<void> {
   const response = await apiFetch(`${API_BASE}/auth/delete-account`, {
     method: "POST",
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({ password }),
+    body: JSON.stringify({ authVerifier }),
   });
 
   if (!response.ok) {
@@ -134,6 +163,12 @@ export async function getMyPrivateKeyVault(
     },
     body: JSON.stringify(verificationToken ? { verificationToken } : {}),
   });
+
+  if (response.status === 401) {
+    const error = await response.json().catch(() => ({}));
+    if (!verificationToken) throw new Error("TOKEN_EXPIRED");
+    throw new Error(error.message || "개인키 암호화 데이터 조회에 실패했습니다");
+  }
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
@@ -205,6 +240,10 @@ export async function listWebAuthnCredentials(token: string): Promise<PasskeyCre
     headers: { Authorization: `Bearer ${token}` },
   });
 
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
+
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(error.message || "패스키 목록을 불러오지 못했습니다");
@@ -223,6 +262,10 @@ export async function deleteWebAuthnCredential(token: string, credentialId: stri
     },
     body: JSON.stringify({ credentialId }),
   });
+
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
@@ -244,17 +287,71 @@ export async function updateWebAuthnCredentialMasterKey(
     body: JSON.stringify({ credentialId, encryptedMasterKey }),
   });
 
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
+
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(error.message || "패스키 마스터키 연동에 실패했습니다");
   }
 }
 
-export async function getWebAuthnRegisterOptions(token: string): Promise<any> {
+export async function getWebAuthnLoginOptions(): Promise<{ challengeId: string; options: any }> {
+  const response = await apiFetch(`${API_BASE}/webauthn/login-options`, {
+    method: "POST",
+  });
+
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.message || "패스키 로그인 옵션을 불러오지 못했습니다");
+  }
+
+  return response.json();
+}
+
+export async function verifyWebAuthnLogin(
+  challengeId: string,
+  credentialId: string,
+  clientDataJSON: string,
+  authenticatorData: string,
+  signature: string
+): Promise<{
+  token: string;
+  user: { id: string; username: string };
+  r0Salt: string;
+  hasPasskey?: boolean;
+  hasMasterKeyPasskey?: boolean;
+}> {
+  const response = await apiFetch(`${API_BASE}/webauthn/login-verify`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      challengeId,
+      credentialId,
+      clientDataJSON,
+      authenticatorData,
+      signature,
+    }),
+  });
+
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.message || "패스키 로그인에 실패했습니다");
+  }
+
+  return response.json();
+}
+
+export async function getWebAuthnRegisterOptions(token: string): Promise<{ challengeId: string; options: any }> {
   const response = await apiFetch(`${API_BASE}/webauthn/register-options`, {
     method: "POST",
     headers: { Authorization: `Bearer ${token}` },
   });
+
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
 
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
@@ -266,6 +363,7 @@ export async function getWebAuthnRegisterOptions(token: string): Promise<any> {
 
 export async function verifyWebAuthnRegistration(
   token: string,
+  challengeId: string,
   credentialId: string,
   publicKey: string,
   counter: number,
@@ -281,6 +379,7 @@ export async function verifyWebAuthnRegistration(
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
+      challengeId,
       credentialId,
       name,
       publicKey,
@@ -291,6 +390,10 @@ export async function verifyWebAuthnRegistration(
     }),
   });
 
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
+
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(error.message || "Failed to verify credential");
@@ -299,7 +402,10 @@ export async function verifyWebAuthnRegistration(
   return response.json();
 }
 
-export async function getWebAuthnAuthenticateOptions(token: string, credentialId?: string): Promise<any> {
+export async function getWebAuthnAuthenticateOptions(
+  token: string,
+  credentialId?: string
+): Promise<{ challengeId: string; options: any }> {
   const response = await apiFetch(`${API_BASE}/webauthn/authenticate-options`, {
     method: "POST",
     headers: {
@@ -308,6 +414,10 @@ export async function getWebAuthnAuthenticateOptions(token: string, credentialId
     },
     body: JSON.stringify(credentialId ? { credentialId } : {}),
   });
+
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
 
   if (response.status === 400) {
     const error = await response.json().catch(() => ({}));
@@ -324,6 +434,7 @@ export async function getWebAuthnAuthenticateOptions(token: string, credentialId
 
 export async function verifyWebAuthnAuthentication(
   token: string,
+  challengeId: string,
   credentialId: string,
   clientDataJSON: string,
   authenticatorData: string,
@@ -342,6 +453,7 @@ export async function verifyWebAuthnAuthentication(
       Authorization: `Bearer ${token}`,
     },
     body: JSON.stringify({
+      challengeId,
       credentialId,
       clientDataJSON,
       authenticatorData,
@@ -349,90 +461,14 @@ export async function verifyWebAuthnAuthentication(
     }),
   });
 
+  if (response.status === 401) {
+    throw new Error("TOKEN_EXPIRED");
+  }
+
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
     throw new Error(error.message || "Failed to verify authentication");
   }
 
   return response.json();
-}
-
-const FALLBACK_WORDS = [
-  "ability", "absent", "absorb", "abstract", "academy", "accent", "account", "action",
-  "active", "actor", "advance", "airport", "album", "alert", "algebra", "alien",
-  "alley", "alpha", "alpine", "amber", "anchor", "angel", "anthem", "apple",
-  "apron", "arcade", "arctic", "arena", "arrow", "artist", "aspect", "atom",
-  "attic", "august", "autumn", "avatar", "avenue", "bacon", "badge", "baker",
-  "balcony", "bamboo", "banana", "banner", "baron", "barrel", "beacon", "beauty",
-  "bicycle", "binary", "bird", "biscuit", "blade", "blanket", "blast", "blossom",
-  "bounce", "breeze", "bridge", "bronze", "bubble", "bullet", "cabin", "cactus",
-  "camel", "camera", "canyon", "canvas", "captain", "caravan", "carbon", "carpet",
-  "castle", "cater", "cedar", "celery", "cereal", "chalk", "champion", "channel",
-  "chapter", "charcoal", "charm", "cherry", "chest", "cider", "cinnamon", "circle",
-  "citizen", "citrus", "civic", "clay", "cliff", "climate", "clover", "cluster",
-  "coastal", "cobra", "coffee", "coin", "colony", "comet", "compass", "concert",
-  "copper", "coral", "corner", "cosmos", "cotton", "cradle", "crater", "creek",
-  "cricket", "crown", "crystal", "cube", "current", "curtain", "cushion", "cylinder",
-  "dairy", "daisy", "dancer", "dawn", "decade", "delta", "desert", "device",
-  "diamond", "diner", "disco", "dolphin", "dragon", "drift", "drum", "dynasty",
-  "eagle", "echo", "eclipse", "effort", "elastic", "elder", "element", "elevator",
-  "embark", "emerald", "engine", "enigma", "epoch", "equator", "escape", "essence",
-  "eternal", "event", "exile", "fabric", "falcon", "fame", "fantasy", "farmer",
-  "feather", "field", "filter", "finch", "finger", "firm", "fiscal", "flavor",
-  "flight", "flock", "floral", "flute", "foothill", "forest", "fossil", "founder",
-  "fountain", "fox", "frost", "fruit", "furnace", "galaxy", "gallery", "gamma",
-  "garden", "garlic", "gateway", "gemini", "genius", "gentle", "geology", "glacier",
-  "glance", "glider", "glimmer", "globe", "glory", "glove", "goblet", "goddess",
-  "golden", "gospel", "grain", "granite", "grapes", "grass", "gravity", "grove",
-  "guitar", "habitat", "hammer", "harbor", "harvest", "haven", "hawk", "hazard",
-  "hazel", "header", "heart", "helmet", "heroic", "highway", "horizon", "humble",
-  "hunter", "hybrid", "hyper", "iceberg", "icon", "impact", "impulse", "indigo",
-  "island", "jacket", "jaguar", "jasper", "jelly", "jewel", "jigsaw", "jockey",
-  "journey", "jubilee", "jungle", "jupiter", "kayak", "kernel", "kettle", "keyboard",
-  "kinetic", "kingdom", "kitchen", "knight", "koala", "ladder", "lagoon", "lantern",
-  "laptop", "laser", "laurel", "lavender", "legend", "lemon", "leopard", "level",
-  "liberty", "light", "lily", "limit", "linen", "lion", "liquid", "lizard",
-  "llama", "lobster", "logic", "lotus", "lumber", "lunar", "luxury", "lyric"
-];
-
-function generateLocalPassphrase(wordCount = 4): string {
-  const chosen: string[] = [];
-  const randomIndices = new Uint32Array(wordCount);
-  window.crypto.getRandomValues(randomIndices);
-  for (let i = 0; i < wordCount; i++) {
-    chosen.push(FALLBACK_WORDS[randomIndices[i] % FALLBACK_WORDS.length]);
-  }
-  return chosen.join("-");
-}
-
-/**
- * Generates a random dictionary passphrase using https://makemeapassword.ligos.net/api/v1/passphrase/json?pc=10&wc=5&sp=1&nums=0&whenNum=never
- * Randomly picks one from the results that contains no numbers.
- * Words are separated by "-" instead of spaces.
- * Falls back to local crypto random dictionary words if network/offline occurs.
- */
-export async function fetchDictionaryPassphrase(): Promise<string> {
-  try {
-    const res = await fetch(
-      "https://makemeapassword.ligos.net/api/v1/passphrase/json?pc=10&wc=5&sp=1&nums=0&whenNum=never"
-    );
-    if (res.ok) {
-      const data = await res.json();
-      if (data && Array.isArray(data.pws) && data.pws.length > 0) {
-        // 결과 중 숫자가 포함되어 있지 않은 패스프레이즈 필터링 후 랜덤 선택
-        const noNumberPhrases = data.pws
-          .filter((p: unknown) => typeof p === "string" && !/\d/.test(p as string))
-          .map((p: string) => p.trim())
-          .filter((p: string) => p.length > 0);
-
-        if (noNumberPhrases.length > 0) {
-          const randomIndex = Math.floor(Math.random() * noNumberPhrases.length);
-          return noNumberPhrases[randomIndex].split(/\s+/).join("-");
-        }
-      }
-    }
-  } catch (err) {
-    console.warn("Ligos passphrase API unavailable, using local dictionary fallback", err);
-  }
-  return generateLocalPassphrase(5);
 }

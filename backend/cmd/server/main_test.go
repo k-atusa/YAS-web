@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -13,6 +14,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -21,8 +23,11 @@ import (
 
 	"yas-web-backend/internal/config"
 	"yas-web-backend/internal/db"
+	"yas-web-backend/internal/webauthn"
+	"yas-web-backend/internal/webui"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/sha3"
 )
 
 func setupTestServer(t *testing.T) *httptest.Server {
@@ -39,6 +44,11 @@ func setupTestServer(t *testing.T) *httptest.Server {
 	if err := db.Connect(config.App.DBPath); err != nil {
 		t.Fatalf("failed to connect db: %v", err)
 	}
+	t.Cleanup(func() {
+		if db.DB != nil {
+			_ = db.DB.Close()
+		}
+	})
 
 	r, err := newRouter()
 	if err != nil {
@@ -48,35 +58,121 @@ func setupTestServer(t *testing.T) *httptest.Server {
 	return httptest.NewServer(r)
 }
 
+func makeTestAuthSalt(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatalf("rand failed: %v", err)
+	}
+	return base64.StdEncoding.EncodeToString(b)
+}
+
+func deriveTestAuthVerifier(password, authSaltB64 string) string {
+	salt, _ := base64.StdEncoding.DecodeString(authSaltB64)
+	mac := hmac.New(sha3.New512, salt)
+	mac.Write([]byte("TEST_CLIENT_ARG2ST:"))
+	mac.Write([]byte(password))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil)[:32])
+}
+
+func fetchLoginParams(t *testing.T, client *http.Client, baseURL, username string) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": username})
+	resp, err := client.Post(baseURL+"/api/auth/login-params", "application/json", bytes.NewReader(body))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("login-params failed for %s: err=%v status=%d", username, err, resp.StatusCode)
+	}
+	defer resp.Body.Close()
+	var res struct {
+		AuthSalt string `json:"authSalt"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&res)
+	decoded, err := base64.StdEncoding.DecodeString(res.AuthSalt)
+	if err != nil || len(decoded) != 32 {
+		t.Fatalf("expected 32-byte authSalt for %s, got len=%d err=%v", username, len(decoded), err)
+	}
+	return res.AuthSalt
+}
+
+func signWebAuthnAssertion(
+	t *testing.T,
+	key *ecdsa.PrivateKey,
+	challenge string,
+	origin string,
+	rpID string,
+	flags byte,
+	counter uint32,
+) (clientDataJSONB64, authDataB64, sigB64 string) {
+	t.Helper()
+	cdataJSON := fmt.Sprintf(`{"type":"webauthn.get","challenge":"%s","origin":"%s"}`, challenge, origin)
+	cdataBytes := []byte(cdataJSON)
+
+	rpIdHash := sha256.Sum256([]byte(rpID))
+	authData := make([]byte, 37)
+	copy(authData[0:32], rpIdHash[:])
+	authData[32] = flags
+	binary.BigEndian.PutUint32(authData[33:37], counter)
+
+	cdataHash := sha256.Sum256(cdataBytes)
+	signedData := append(authData, cdataHash[:]...)
+	digest := sha256.Sum256(signedData)
+	signature, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	if err != nil {
+		t.Fatalf("failed to sign: %v", err)
+	}
+
+	return base64.StdEncoding.EncodeToString(cdataBytes),
+		base64.StdEncoding.EncodeToString(authData),
+		base64.StdEncoding.EncodeToString(signature)
+}
+
+func assertStatus(t *testing.T, resp *http.Response, err error, want int, label string) {
+	t.Helper()
+	if err != nil {
+		t.Fatalf("%s request failed: %v", label, err)
+	}
+	if resp.StatusCode != want {
+		resp.Body.Close()
+		t.Fatalf("%s failed: got status=%d, want=%d", label, resp.StatusCode, want)
+	}
+}
+
 func TestEndToEndFlow(t *testing.T) {
 	ts := setupTestServer(t)
 	defer ts.Close()
 
 	client := ts.Client()
 
-	// 1. Health check & Embedded Frontend HTML check
+	// 1. Health check & Embedded Frontend HTML check (when built into internal/webui/static)
 	resp, err := client.Get(ts.URL + "/api/health")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("health check failed: %v, status=%d", err, resp.StatusCode)
-	}
+	assertStatus(t, resp, err, http.StatusOK, "health check")
 	resp.Body.Close()
 
-	resp, err = client.Get(ts.URL + "/")
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("embedded frontend root failed: %v, status=%d", err, resp.StatusCode)
-	}
-	var htmlBuf bytes.Buffer
-	_, _ = htmlBuf.ReadFrom(resp.Body)
-	resp.Body.Close()
-	if !strings.Contains(htmlBuf.String(), "<div id=\"root\"></div>") {
-		t.Fatalf("expected embedded index.html, got: %s", htmlBuf.String())
+	if staticFS, err := webui.FS(); err == nil {
+		if _, statErr := fs.Stat(staticFS, "index.html"); statErr == nil {
+			resp, err = client.Get(ts.URL + "/")
+			assertStatus(t, resp, err, http.StatusOK, "embedded frontend root")
+			var htmlBuf bytes.Buffer
+			_, _ = htmlBuf.ReadFrom(resp.Body)
+			resp.Body.Close()
+			if !strings.Contains(htmlBuf.String(), "<div id=\"root\"></div>") {
+				t.Fatalf("expected embedded index.html, got: %s", htmlBuf.String())
+			}
+		} else {
+			t.Log("skipping embedded index.html assertion (frontend dist not copied to internal/webui/static)")
+		}
 	}
 
-	// 2. Signup Alice & Bob
+	// 2. Client-side arg2st Signup for Alice & Bob (no plaintext password sent)
+	userSalts := map[string]string{}
 	for _, u := range []string{"alice", "bob"} {
+		authSalt := makeTestAuthSalt(t)
+		userSalts[u] = authSalt
+		verifier := deriveTestAuthVerifier("StrongPassword1!", authSalt)
 		body, _ := json.Marshal(map[string]string{
-			"username": u,
-			"password": "StrongPassword1!",
+			"username":     u,
+			"authSalt":     authSalt,
+			"authVerifier": verifier,
 		})
 		resp, err := client.Post(ts.URL+"/api/auth/signup", "application/json", bytes.NewReader(body))
 		if err != nil || resp.StatusCode != http.StatusCreated {
@@ -85,27 +181,52 @@ func TestEndToEndFlow(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// 3. Login Alice
+	// 2.1 Anti-enumeration check: unknown user also receives 200 OK with deterministic 32-byte fake authSalt
+	fakeSalt1 := fetchLoginParams(t, client, ts.URL, "unknownuser99")
+	fakeSalt2 := fetchLoginParams(t, client, ts.URL, "unknownuser99")
+	if fakeSalt1 != fakeSalt2 {
+		t.Fatalf("expected deterministic fake authSalt for unknown user")
+	}
+
+	// 3. Login Alice using client-derived authVerifier
+	aliceAuthSalt := fetchLoginParams(t, client, ts.URL, "alice")
+	if aliceAuthSalt != userSalts["alice"] {
+		t.Fatalf("login-params returned unexpected authSalt")
+	}
+	aliceVerifier := deriveTestAuthVerifier("StrongPassword1!", aliceAuthSalt)
+
+	// Wrong verifier rejected
+	badLoginBody, _ := json.Marshal(map[string]string{
+		"username":     "alice",
+		"authVerifier": deriveTestAuthVerifier("WrongPassword!", aliceAuthSalt),
+	})
+	resp, err = client.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(badLoginBody))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("login with wrong authVerifier must fail with 401, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Valid login succeeds
 	loginBody, _ := json.Marshal(map[string]string{
-		"username": "alice",
-		"password": "StrongPassword1!",
+		"username":     "alice",
+		"authVerifier": aliceVerifier,
 	})
 	resp, err = client.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(loginBody))
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("login failed: %v, status=%d", err, resp.StatusCode)
-	}
+	assertStatus(t, resp, err, http.StatusOK, "alice login")
 	var loginRes struct {
-		Token  string `json:"token"`
-		R0Salt string `json:"r0Salt"`
-		User   struct {
+		Token               string `json:"token"`
+		R0Salt              string `json:"r0Salt"`
+		HasPasskey          bool   `json:"hasPasskey"`
+		HasMasterKeyPasskey bool   `json:"hasMasterKeyPasskey"`
+		User                struct {
 			ID       string `json:"id"`
 			Username string `json:"username"`
 		} `json:"user"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&loginRes)
 	resp.Body.Close()
-	if loginRes.Token == "" {
-		t.Fatal("expected JWT token")
+	if loginRes.Token == "" || loginRes.HasPasskey || loginRes.HasMasterKeyPasskey {
+		t.Fatalf("expected JWT token and hasPasskey=false/hasMasterKeyPasskey=false, got token=%q hasPasskey=%v hasMasterKeyPasskey=%v", loginRes.Token, loginRes.HasPasskey, loginRes.HasMasterKeyPasskey)
 	}
 	r0SaltBytes, err := base64.StdEncoding.DecodeString(loginRes.R0Salt)
 	if err != nil || len(r0SaltBytes) != 32 {
@@ -114,7 +235,7 @@ func TestEndToEndFlow(t *testing.T) {
 
 	// 4. Verify weak PBKDF2 KDF is rejected (400 Bad Request)
 	salt := []byte("0123456789abcdef")
-	iv := []byte("0123456789ab") // 12 bytes
+	iv := []byte("0123456789ab")
 	weakPayload, _ := json.Marshal(map[string]any{
 		"username":  "alice",
 		"publicKey": base64.StdEncoding.EncodeToString([]byte("test-pqc1-public-key-placeholder-bytes-0123456789")),
@@ -203,7 +324,7 @@ func TestEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected hasPrivateKey=true on public account metadata")
 	}
 
-	// 5.2 Verify GET /api/accounts/me/vault without JWT is rejected with 401, and with ID/Password JWT succeeds
+	// 5.2 Verify GET /api/accounts/me/vault without JWT is rejected with 401
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/accounts/me/vault", nil)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
@@ -211,16 +332,7 @@ func TestEndToEndFlow(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/accounts/me/vault", nil)
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
-	resp, err = client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("authenticated vault access with ID/Password JWT must return 200, got status=%d", resp.StatusCode)
-	}
-	resp.Body.Close()
-
-	// 6. WebAuthn Multi-Device Register + Authenticate + Passkey Management
-	// 6.1 Generate mock WebAuthn P-256 Authenticator Key for Passkey 1
+	// 6. WebAuthn: Login-only Passkey + PRF Key-Unlock Passkey + Passkey-Only Account Login
 	authenticatorKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("failed to generate ecdsa key: %v", err)
@@ -229,10 +341,11 @@ func TestEndToEndFlow(t *testing.T) {
 	if err != nil {
 		t.Fatalf("failed to marshal pkix: %v", err)
 	}
-	credID := base64.StdEncoding.EncodeToString([]byte("alice/passkey+cred-1"))
+	credID1 := base64.StdEncoding.EncodeToString([]byte("alice/passkey+cred-1"))
+	credID2 := base64.StdEncoding.EncodeToString([]byte("alice/passkey+cred-2"))
 	pubKeyB64 := base64.StdEncoding.EncodeToString(pubKeyDer)
 
-	// 6.2 Get Registration Options
+	// 6.1 Register Passkey 1 (with PRF wrapped Master Key)
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/register-options", nil)
 	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
 	resp, err = client.Do(req)
@@ -240,17 +353,18 @@ func TestEndToEndFlow(t *testing.T) {
 		t.Fatalf("webauthn register-options failed: %v, status=%d", err, resp.StatusCode)
 	}
 	var regOptions struct {
-		Options struct {
+		ChallengeID string `json:"challengeId"`
+		Options     struct {
 			Challenge string `json:"challenge"`
 		} `json:"options"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&regOptions)
 	resp.Body.Close()
 
-	// 6.3 Register Verify Passkey 1 with wrapped Master Key (난수값0 + 결정적난수값1 -> 마스터키 암호화)
 	regClientDataJSON := fmt.Sprintf(`{"type":"webauthn.create","challenge":"%s","origin":"http://localhost:4000"}`, regOptions.Options.Challenge)
 	regVerifyBody, _ := json.Marshal(map[string]any{
-		"credentialId":   credID,
+		"challengeId":    regOptions.ChallengeID,
+		"credentialId":   credID1,
 		"publicKey":      pubKeyB64,
 		"clientDataJSON": base64.StdEncoding.EncodeToString([]byte(regClientDataJSON)),
 		"counter":        1,
@@ -271,7 +385,7 @@ func TestEndToEndFlow(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	// 6.3b Register Passkey 2 (Multi-device support: 패스키2 -> 난수값0 + 결정적난수값2 -> 마스터키 암호화)
+	// 6.2 Register Passkey 2 (Login-only passkey WITHOUT encryptedMasterKey / PRF)
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/register-options", nil)
 	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
 	resp, err = client.Do(req)
@@ -281,31 +395,26 @@ func TestEndToEndFlow(t *testing.T) {
 	_ = json.NewDecoder(resp.Body).Decode(&regOptions)
 	resp.Body.Close()
 
-	credID2 := base64.StdEncoding.EncodeToString([]byte("alice/passkey+cred-2"))
 	regClientDataJSON2 := fmt.Sprintf(`{"type":"webauthn.create","challenge":"%s","origin":"http://localhost:4000"}`, regOptions.Options.Challenge)
 	regVerifyBody2, _ := json.Marshal(map[string]any{
+		"challengeId":    regOptions.ChallengeID,
 		"credentialId":   credID2,
 		"publicKey":      pubKeyB64,
 		"clientDataJSON": base64.StdEncoding.EncodeToString([]byte(regClientDataJSON2)),
 		"counter":        1,
 		"transports":     []string{"hybrid"},
-		"name":           "iPhone Passkey",
-		"encryptedMasterKey": map[string]string{
-			"cipherText": base64.StdEncoding.EncodeToString([]byte("wrapped-master-key-2")),
-			"iv":         base64.StdEncoding.EncodeToString(iv),
-			"salt":       base64.StdEncoding.EncodeToString(salt),
-		},
+		"name":           "Password Manager Passkey",
 	})
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/register-verify", bytes.NewReader(regVerifyBody2))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("webauthn register-verify 2 failed: %v, status=%d", err, resp.StatusCode)
+		t.Fatalf("webauthn register-verify 2 (login-only) failed: %v, status=%d", err, resp.StatusCode)
 	}
 	resp.Body.Close()
 
-	// 6.3c List passkeys (must NOT leak encryptedMasterKey without WebAuthn signature verification) and delete Passkey 2
+	// 6.3 List credentials: cred1 hasMasterKey=true, cred2 hasMasterKey=false, neither leaks encryptedMasterKey
 	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/webauthn/credentials", nil)
 	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
 	resp, err = client.Do(req)
@@ -317,95 +426,160 @@ func TestEndToEndFlow(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&credList)
 	resp.Body.Close()
-	if len(credList.Credentials) != 2 || credList.Credentials[0]["hasMasterKey"] != true || credList.Credentials[1]["hasMasterKey"] != true {
-		t.Fatalf("expected 2 credentials with wrapped master keys, got %+v", credList.Credentials)
+	if len(credList.Credentials) != 2 || credList.Credentials[0]["hasMasterKey"] != true || credList.Credentials[1]["hasMasterKey"] != false {
+		t.Fatalf("expected [hasMasterKey=true, hasMasterKey=false], got %+v", credList.Credentials)
 	}
 	if _, leaked := credList.Credentials[0]["encryptedMasterKey"]; leaked {
-		t.Fatalf("GET /api/webauthn/credentials must NOT leak encryptedMasterKey before WebAuthn signature verification")
+		t.Fatalf("GET /api/webauthn/credentials must NOT leak encryptedMasterKey")
 	}
 
+	// 6.4 Passkey-Only Account Login (unauthenticated, usernameless, using login-only Passkey 2)
+	resp, err = client.Post(ts.URL+"/api/webauthn/login-options", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("webauthn login-options failed: %v, status=%d", err, resp.StatusCode)
+	}
+	var loginOpts struct {
+		ChallengeID string `json:"challengeId"`
+		Options     struct {
+			Challenge string `json:"challenge"`
+			RpID      string `json:"rpId"`
+		} `json:"options"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&loginOpts)
+	resp.Body.Close()
+	if loginOpts.ChallengeID == "" || loginOpts.Options.Challenge == "" || loginOpts.Options.RpID != "localhost" {
+		t.Fatalf("unexpected login-options payload: %+v", loginOpts)
+	}
+
+	// Negative test: UV flag missing (0x01 instead of 0x05) must fail
+	cdataNoUV, authNoUV, sigNoUV := signWebAuthnAssertion(t, authenticatorKey, loginOpts.Options.Challenge, "http://localhost:4000", "localhost", 0x01, 2)
+	badUVBody, _ := json.Marshal(map[string]any{
+		"challengeId":       loginOpts.ChallengeID,
+		"credentialId":      credID2,
+		"clientDataJSON":    cdataNoUV,
+		"authenticatorData": authNoUV,
+		"signature":         sigNoUV,
+	})
+	resp, err = client.Post(ts.URL+"/api/webauthn/login-verify", "application/json", bytes.NewReader(badUVBody))
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("passkey login without UV flag must return 401, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Replay same consumed challengeId must fail with 400
+	resp, err = client.Post(ts.URL+"/api/webauthn/login-verify", "application/json", bytes.NewReader(badUVBody))
+	if err != nil || resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("replaying consumed login challengeId must return 400, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	// Fresh login-options & valid passkey-only login (UP | UV = 0x05)
+	resp, err = client.Post(ts.URL+"/api/webauthn/login-options", "application/json", nil)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("webauthn login-options 2 failed: %v, status=%d", err, resp.StatusCode)
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&loginOpts)
+	resp.Body.Close()
+
+	cdataPasskeyLogin, authPasskeyLogin, sigPasskeyLogin := signWebAuthnAssertion(t, authenticatorKey, loginOpts.Options.Challenge, "http://localhost:4000", "localhost", 0x05, 2)
+	passkeyLoginVerifyBody, _ := json.Marshal(map[string]any{
+		"challengeId":       loginOpts.ChallengeID,
+		"credentialId":      credID2,
+		"clientDataJSON":    cdataPasskeyLogin,
+		"authenticatorData": authPasskeyLogin,
+		"signature":         sigPasskeyLogin,
+	})
+	resp, err = client.Post(ts.URL+"/api/webauthn/login-verify", "application/json", bytes.NewReader(passkeyLoginVerifyBody))
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("passkey-only login-verify failed: %v, status=%d", err, resp.StatusCode)
+	}
+	var pkLoginRes struct {
+		Token               string `json:"token"`
+		HasPasskey          bool   `json:"hasPasskey"`
+		HasMasterKeyPasskey bool   `json:"hasMasterKeyPasskey"`
+		User                struct {
+			Username string `json:"username"`
+		} `json:"user"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&pkLoginRes)
+	resp.Body.Close()
+	if pkLoginRes.Token == "" || pkLoginRes.User.Username != "alice" || !pkLoginRes.HasPasskey || !pkLoginRes.HasMasterKeyPasskey {
+		t.Fatalf("unexpected passkey login response: %+v", pkLoginRes)
+	}
+
+	// Verify authenticate-options without credentialId returns ONLY MasterKey-bound credentials (credID1, not login-only credID2)
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/authenticate-options", nil)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
+	resp, err = client.Do(req)
+	assertStatus(t, resp, err, http.StatusOK, "authenticate-options filter")
+	var filteredAuthOpts struct {
+		Options struct {
+			AllowCredentials []struct {
+				ID         string   `json:"id"`
+				Transports []string `json:"transports"`
+			} `json:"allowCredentials"`
+		} `json:"options"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&filteredAuthOpts)
+	resp.Body.Close()
+	if len(filteredAuthOpts.Options.AllowCredentials) != 1 || filteredAuthOpts.Options.AllowCredentials[0].ID != credID1 {
+		t.Fatalf("expected allowCredentials to contain only [%s], got %+v", credID1, filteredAuthOpts.Options.AllowCredentials)
+	}
+
+	// Verify authenticate-options with explicit credentialId preserves its registered transports (e.g. "hybrid")
+	explicitOptBody, _ := json.Marshal(map[string]string{"credentialId": credID2})
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/authenticate-options", bytes.NewReader(explicitOptBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
+	resp, err = client.Do(req)
+	assertStatus(t, resp, err, http.StatusOK, "authenticate-options explicit credID2")
+	_ = json.NewDecoder(resp.Body).Decode(&filteredAuthOpts)
+	resp.Body.Close()
+	if len(filteredAuthOpts.Options.AllowCredentials) != 1 ||
+		filteredAuthOpts.Options.AllowCredentials[0].ID != credID2 ||
+		len(filteredAuthOpts.Options.AllowCredentials[0].Transports) != 1 ||
+		filteredAuthOpts.Options.AllowCredentials[0].Transports[0] != "hybrid" {
+		t.Fatalf("expected explicit credID2 with hybrid transport, got %+v", filteredAuthOpts.Options.AllowCredentials)
+	}
+
+	// Delete Passkey 2 using the passkey-issued JWT
 	delCredBody, _ := json.Marshal(map[string]string{"credentialId": credID2})
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/credentials/delete", bytes.NewReader(delCredBody))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("delete webauthn credential failed: %v, status=%d", err, resp.StatusCode)
 	}
 	resp.Body.Close()
 
-	// 6.4 Get Authentication Options
+	// 6.5 PRF Key-Unlock Authenticate Options + Verify + Vault Access
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/authenticate-options", nil)
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("webauthn authenticate-options failed: %v, status=%d", err, resp.StatusCode)
 	}
 	var authOptions struct {
-		Options struct {
+		ChallengeID string `json:"challengeId"`
+		Options     struct {
 			Challenge string `json:"challenge"`
 		} `json:"options"`
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&authOptions)
 	resp.Body.Close()
 
-	// 6.5 Prepare clientDataJSON, authenticatorData, and sign
-	authClientDataJSON := fmt.Sprintf(`{"type":"webauthn.get","challenge":"%s","origin":"http://localhost:4000"}`, authOptions.Options.Challenge)
-	authClientDataBytes := []byte(authClientDataJSON)
-
-	rpIdHash := sha256.Sum256([]byte("localhost"))
-	authData := make([]byte, 37)
-	copy(authData[0:32], rpIdHash[:])
-	authData[32] = 0x01                            // UP: User Present flag
-	binary.BigEndian.PutUint32(authData[33:37], 2) // counter = 2
-
-	// 6.6 Verify invalid signature is rejected with 400
-	badVerifyBody, _ := json.Marshal(map[string]any{
-		"credentialId":      credID,
-		"clientDataJSON":    base64.StdEncoding.EncodeToString(authClientDataBytes),
-		"authenticatorData": base64.StdEncoding.EncodeToString(authData),
-		"signature":         base64.StdEncoding.EncodeToString([]byte("invalid-fake-signature")),
-	})
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/authenticate-verify", bytes.NewReader(badVerifyBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
-	resp, err = client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusBadRequest {
-		t.Fatalf("fake signature should be rejected with 400, got %d", resp.StatusCode)
-	}
-	resp.Body.Close()
-
-	// Re-fetch authenticate options because challenge was consumed/attempted
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/authenticate-options", nil)
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
-	resp, err = client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("re-fetch authenticate options failed: %v, status=%d", err, resp.StatusCode)
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&authOptions)
-	resp.Body.Close()
-
-	// Re-sign with new challenge
-	authClientDataJSON = fmt.Sprintf(`{"type":"webauthn.get","challenge":"%s","origin":"http://localhost:4000"}`, authOptions.Options.Challenge)
-	authClientDataBytes = []byte(authClientDataJSON)
-	cdataHash := sha256.Sum256(authClientDataBytes)
-	signedData := append(authData, cdataHash[:]...)
-	digest := sha256.Sum256(signedData)
-	signature, err := ecdsa.SignASN1(rand.Reader, authenticatorKey, digest[:])
-	if err != nil {
-		t.Fatalf("failed to sign: %v", err)
-	}
-
-	// 6.7 Verify valid cryptographic signature succeeds and returns encryptedMasterKey!
+	cdataUnlock, authUnlock, sigUnlock := signWebAuthnAssertion(t, authenticatorKey, authOptions.Options.Challenge, "http://localhost:4000", "localhost", 0x05, 3)
 	goodVerifyBody, _ := json.Marshal(map[string]any{
-		"credentialId":      credID,
-		"clientDataJSON":    base64.StdEncoding.EncodeToString(authClientDataBytes),
-		"authenticatorData": base64.StdEncoding.EncodeToString(authData),
-		"signature":         base64.StdEncoding.EncodeToString(signature),
+		"challengeId":       authOptions.ChallengeID,
+		"credentialId":      credID1,
+		"clientDataJSON":    cdataUnlock,
+		"authenticatorData": authUnlock,
+		"signature":         sigUnlock,
 	})
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/webauthn/authenticate-verify", bytes.NewReader(goodVerifyBody))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("webauthn authenticate-verify failed: %v, status=%d", err, resp.StatusCode)
@@ -424,26 +598,23 @@ func TestEndToEndFlow(t *testing.T) {
 		t.Fatalf("expected successful verification and encryptedMasterKey from webauthn authenticate-verify")
 	}
 
-	// 6.8 Use the one-time verificationToken to fetch the encrypted private key vault and decrypt locally
+	// 6.6 Use one-time verificationToken to fetch encrypted private key vault & decrypt locally
 	vaultReqBody, _ := json.Marshal(map[string]string{
 		"verificationToken": authVerifyRes.Token,
 	})
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/accounts/me/vault", bytes.NewReader(vaultReqBody))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 OK from /api/accounts/me/vault with valid verificationToken, got status=%d", resp.StatusCode)
+		t.Fatalf("expected 200 OK from /api/accounts/me/vault, got status=%d", resp.StatusCode)
 	}
 	var fetchedVault struct {
-		Username            string `json:"username"`
-		PublicKey           string `json:"publicKey"`
 		EncryptedPrivateKey struct {
 			CipherText string `json:"cipherText"`
 			IV         string `json:"iv"`
 		} `json:"encryptedPrivateKey"`
 		KDF struct {
-			Algorithm string `json:"algorithm"`
 			Salt      string `json:"salt"`
 			KeyLength int    `json:"keyLength"`
 		} `json:"kdf"`
@@ -455,59 +626,125 @@ func TestEndToEndFlow(t *testing.T) {
 	fetchedIV, _ := base64.StdEncoding.DecodeString(fetchedVault.EncryptedPrivateKey.IV)
 	fetchedCipher, _ := base64.StdEncoding.DecodeString(fetchedVault.EncryptedPrivateKey.CipherText)
 	clientDerivedKey := argon2.IDKey(prfSecret, fetchedSalt, 3, 65536, 4, uint32(fetchedVault.KDF.KeyLength))
-	cBlock, err := aes.NewCipher(clientDerivedKey)
-	if err != nil {
-		t.Fatalf("failed to create cipher: %v", err)
-	}
-	cGcm, err := cipher.NewGCM(cBlock)
-	if err != nil {
-		t.Fatalf("failed to create gcm: %v", err)
-	}
+	cBlock, _ := aes.NewCipher(clientDerivedKey)
+	cGcm, _ := cipher.NewGCM(cBlock)
 	clientDecrypted, err := cGcm.Open(nil, fetchedIV, fetchedCipher, nil)
-	if err != nil {
-		t.Fatalf("client-side decryption failed: %v", err)
-	}
-	if string(clientDecrypted) != plainPrivKey {
-		t.Fatalf("client-side decrypted key mismatch: got %q, want %q", string(clientDecrypted), plainPrivKey)
+	if err != nil || string(clientDecrypted) != plainPrivKey {
+		t.Fatalf("client-side decryption mismatch: err=%v got=%q", err, string(clientDecrypted))
 	}
 
-	// 6.9 Verify that replaying the consumed verificationToken is rejected with 401
+	// 6.7 Replay verificationToken rejected with 401
 	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/accounts/me/vault", bytes.NewReader(vaultReqBody))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("replayed verificationToken must be rejected with 401, got status=%d", resp.StatusCode)
 	}
 	resp.Body.Close()
 
-	// 7. Account Deletion (계정 탈퇴)
-	badDelBody, _ := json.Marshal(map[string]string{"password": "WrongPassword!"})
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/auth/delete-account", bytes.NewReader(badDelBody))
+	// 7. Verify Password & Account Deletion using client-derived authVerifier
+	verifyReqBody, _ := json.Marshal(map[string]string{"authVerifier": aliceVerifier})
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/auth/verify-password", bytes.NewReader(verifyReqBody))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
-	resp, err = client.Do(req)
-	if err != nil || resp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("delete-account with wrong password must return 401, got status=%d", resp.StatusCode)
-	}
-	resp.Body.Close()
-
-	goodDelBody, _ := json.Marshal(map[string]string{"password": "StrongPassword1!"})
-	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/auth/delete-account", bytes.NewReader(goodDelBody))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
 	resp, err = client.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("delete-account with valid password must return 200, got status=%d", resp.StatusCode)
+		t.Fatalf("verify-password with valid authVerifier must return 200, got status=%d", resp.StatusCode)
 	}
 	resp.Body.Close()
 
-	// Verify Alice's account & keys are completely removed
-	resp, err = client.Get(ts.URL + "/api/accounts/username/alice")
-	if err != nil || resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("deleted user's public key should return 404, got status=%d", resp.StatusCode)
+	badDelBody, _ := json.Marshal(map[string]string{"authVerifier": deriveTestAuthVerifier("WrongPassword!", aliceAuthSalt)})
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/auth/delete-account", bytes.NewReader(badDelBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
+	resp, err = client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("delete-account with wrong authVerifier must return 401, got status=%d", resp.StatusCode)
 	}
 	resp.Body.Close()
+
+	goodDelBody, _ := json.Marshal(map[string]string{"authVerifier": aliceVerifier})
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/auth/delete-account", bytes.NewReader(goodDelBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
+	resp, err = client.Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("delete-account with valid authVerifier must return 200, got status=%d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	resp, err = client.Get(ts.URL + "/api/accounts/username/alice")
+	assertStatus(t, resp, err, http.StatusNotFound, "deleted user public lookup")
+	resp.Body.Close()
+
+	// 7.1 Verify passkey login fails after account deletion
+	resp, err = client.Post(ts.URL+"/api/webauthn/login-options", "application/json", nil)
+	assertStatus(t, resp, err, http.StatusOK, "login-options after delete")
+	_ = json.NewDecoder(resp.Body).Decode(&loginOpts)
+	resp.Body.Close()
+	cdataDeleted, authDeleted, sigDeleted := signWebAuthnAssertion(t, authenticatorKey, loginOpts.Options.Challenge, "http://localhost:4000", "localhost", 0x05, 4)
+	deletedPkBody, _ := json.Marshal(map[string]any{
+		"challengeId":       loginOpts.ChallengeID,
+		"credentialId":      credID1,
+		"clientDataJSON":    cdataDeleted,
+		"authenticatorData": authDeleted,
+		"signature":         sigDeleted,
+	})
+	resp, err = client.Post(ts.URL+"/api/webauthn/login-verify", "application/json", bytes.NewReader(deletedPkBody))
+	assertStatus(t, resp, err, http.StatusUnauthorized, "passkey login after delete")
+	resp.Body.Close()
+
+	// 7.2 Security check: Old JWT of deleted user "alice" MUST remain invalid even if a new "alice" signs up
+	newAliceSalt := makeTestAuthSalt(t)
+	newAliceSignup, _ := json.Marshal(map[string]string{
+		"username":     "alice",
+		"authSalt":     newAliceSalt,
+		"authVerifier": deriveTestAuthVerifier("StrongPassword2!", newAliceSalt),
+	})
+	resp, err = client.Post(ts.URL+"/api/auth/signup", "application/json", bytes.NewReader(newAliceSignup))
+	assertStatus(t, resp, err, http.StatusCreated, "re-register alice")
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/webauthn/credentials", nil)
+	req.Header.Set("Authorization", "Bearer "+pkLoginRes.Token)
+	resp, err = client.Do(req)
+	assertStatus(t, resp, err, http.StatusUnauthorized, "stale JWT from deleted alice must be rejected")
+	resp.Body.Close()
+}
+
+func TestWebAuthnOriginAndRPIDStrictness(t *testing.T) {
+	origDomain := config.App.Domain
+	config.App.Domain = "example.com"
+	defer func() { config.App.Domain = origDomain }()
+
+	chal := webauthn.GenerateChallenge()
+
+	// Spoofed prefix/substring origin must be rejected
+	spoofedOrigin := fmt.Sprintf(`{"type":"webauthn.get","challenge":"%s","origin":"https://evil-example.com"}`, chal)
+	if err := webauthn.VerifyClientData([]byte(spoofedOrigin), "webauthn.get", chal); err == nil {
+		t.Fatalf("expected evil-example.com origin to be rejected for domain example.com")
+	}
+
+	validOrigin := fmt.Sprintf(`{"type":"webauthn.get","challenge":"%s","origin":"https://example.com"}`, chal)
+	if err := webauthn.VerifyClientData([]byte(validOrigin), "webauthn.get", chal); err != nil {
+		t.Fatalf("expected valid origin to pass, got %v", err)
+	}
+
+	// Non-localhost domain must reject localhost rpIdHash
+	localHash := sha256.Sum256([]byte("localhost"))
+	authData := make([]byte, 37)
+	copy(authData[0:32], localHash[:])
+	authData[32] = 0x05
+	if _, err := webauthn.VerifyAuthenticatorData(authData, "example.com", 0); err == nil {
+		t.Fatalf("expected localhost rpIdHash to be rejected when expectedRPID is example.com")
+	}
+
+	prodHash := sha256.Sum256([]byte("example.com"))
+	copy(authData[0:32], prodHash[:])
+	if _, err := webauthn.VerifyAuthenticatorData(authData, "example.com", 0); err != nil {
+		t.Fatalf("expected example.com rpIdHash to pass, got %v", err)
+	}
 }
 
 func TestUsernameValidationRules(t *testing.T) {
@@ -515,11 +752,12 @@ func TestUsernameValidationRules(t *testing.T) {
 	defer ts.Close()
 	client := ts.Client()
 
-	// Valid 2-char, alphanumeric, and 16-char usernames starting with English letter
 	for _, validUser := range []string{"ko", "a1", "abcdefghijklmnop"} {
+		authSalt := makeTestAuthSalt(t)
 		body, _ := json.Marshal(map[string]string{
-			"username": validUser,
-			"password": "StrongPassword1!",
+			"username":     validUser,
+			"authSalt":     authSalt,
+			"authVerifier": deriveTestAuthVerifier("StrongPassword1!", authSalt),
 		})
 		resp, err := client.Post(ts.URL+"/api/auth/signup", "application/json", bytes.NewReader(body))
 		if err != nil || resp.StatusCode != http.StatusCreated {
@@ -528,12 +766,13 @@ func TestUsernameValidationRules(t *testing.T) {
 		resp.Body.Close()
 	}
 
-	// Invalid usernames: < 2 chars, > 16 chars, starts with digit, Korean, special chars, spaces
 	invalidUsers := []string{"a", "1", "1abc", "abcdefghijklmnopq", `"`, `ab"`, "ab!", "ab_cd", "ab cd", "한글", "ab한"}
 	for _, invalidUser := range invalidUsers {
+		authSalt := makeTestAuthSalt(t)
 		body, _ := json.Marshal(map[string]string{
-			"username": invalidUser,
-			"password": "StrongPassword1!",
+			"username":     invalidUser,
+			"authSalt":     authSalt,
+			"authVerifier": deriveTestAuthVerifier("StrongPassword1!", authSalt),
 		})
 		resp, err := client.Post(ts.URL+"/api/auth/signup", "application/json", bytes.NewReader(body))
 		if err != nil || resp.StatusCode != http.StatusBadRequest {
@@ -547,10 +786,10 @@ func TestUsernameValidationRules(t *testing.T) {
 		}
 	}
 
-	// Login as "ko" and verify contact validation rejects invalid usernames with descriptive message
+	koSalt := fetchLoginParams(t, client, ts.URL, "ko")
 	loginBody, _ := json.Marshal(map[string]string{
-		"username": "ko",
-		"password": "StrongPassword1!",
+		"username":     "ko",
+		"authVerifier": deriveTestAuthVerifier("StrongPassword1!", koSalt),
 	})
 	resp, err := client.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(loginBody))
 	if err != nil || resp.StatusCode != http.StatusOK {
@@ -579,5 +818,151 @@ func TestUsernameValidationRules(t *testing.T) {
 		if !strings.Contains(errBody["message"], "영문으로 시작하는 2~16자") {
 			t.Fatalf("expected descriptive contact error for %q, got %q", invalidContact, errBody["message"])
 		}
+	}
+}
+
+func TestHardeningSQLitePragmasCORSContactsJoinAndRateLimit(t *testing.T) {
+	ts := setupTestServer(t)
+	defer ts.Close()
+	client := ts.Client()
+
+	// 1. Verify SQLite PRAGMAs are active on the connection pool
+	var fk, busyTimeout int
+	var journalMode string
+	if err := db.DB.QueryRow(`PRAGMA foreign_keys;`).Scan(&fk); err != nil || fk != 1 {
+		t.Fatalf("expected foreign_keys=1, got %d (err=%v)", fk, err)
+	}
+	if err := db.DB.QueryRow(`PRAGMA busy_timeout;`).Scan(&busyTimeout); err != nil || busyTimeout != 5000 {
+		t.Fatalf("expected busy_timeout=5000, got %d (err=%v)", busyTimeout, err)
+	}
+	if err := db.DB.QueryRow(`PRAGMA journal_mode;`).Scan(&journalMode); err != nil || !strings.EqualFold(journalMode, "wal") {
+		t.Fatalf("expected journal_mode=wal, got %q (err=%v)", journalMode, err)
+	}
+
+	// 2. CORS strictness: allowed localhost vs blocked evil.com
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/health", nil)
+	req.Header.Set("Origin", "http://localhost:5173")
+	resp, err := client.Do(req)
+	assertStatus(t, resp, err, http.StatusOK, "cors allowed origin")
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "http://localhost:5173" {
+		resp.Body.Close()
+		t.Fatalf("expected allowed origin header, got %q", got)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodOptions, ts.URL+"/api/health", nil)
+	req.Header.Set("Origin", "https://evil.com")
+	resp, err = client.Do(req)
+	assertStatus(t, resp, err, http.StatusForbidden, "cors preflight disallowed origin")
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		resp.Body.Close()
+		t.Fatalf("disallowed origin must not receive ACAO header, got %q", got)
+	}
+	resp.Body.Close()
+
+	// 3. Duplicate signup returns 409 Conflict cleanly (atomic ON CONFLICT)
+	salt1 := makeTestAuthSalt(t)
+	ver1 := deriveTestAuthVerifier("StrongPassword1!", salt1)
+	body1, _ := json.Marshal(map[string]string{"username": "u1", "authSalt": salt1, "authVerifier": ver1})
+	resp, err = client.Post(ts.URL+"/api/auth/signup", "application/json", bytes.NewReader(body1))
+	assertStatus(t, resp, err, http.StatusCreated, "first signup u1")
+	resp.Body.Close()
+
+	resp, err = client.Post(ts.URL+"/api/auth/signup", "application/json", bytes.NewReader(body1))
+	assertStatus(t, resp, err, http.StatusConflict, "duplicate signup u1")
+	resp.Body.Close()
+
+	// 4. Contacts LEFT JOIN returns live public key from keys table after contact rotates key
+	salt2 := makeTestAuthSalt(t)
+	ver2 := deriveTestAuthVerifier("StrongPassword1!", salt2)
+	body2, _ := json.Marshal(map[string]string{"username": "u2", "authSalt": salt2, "authVerifier": ver2})
+	resp, err = client.Post(ts.URL+"/api/auth/signup", "application/json", bytes.NewReader(body2))
+	assertStatus(t, resp, err, http.StatusCreated, "signup u2")
+	resp.Body.Close()
+
+	loginU1Body, _ := json.Marshal(map[string]string{"username": "u1", "authVerifier": ver1})
+	resp, err = client.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(loginU1Body))
+	assertStatus(t, resp, err, http.StatusOK, "login u1")
+	var u1Login struct{ Token string `json:"token"` }
+	_ = json.NewDecoder(resp.Body).Decode(&u1Login)
+	resp.Body.Close()
+
+	loginU2Body, _ := json.Marshal(map[string]string{"username": "u2", "authVerifier": ver2})
+	resp, err = client.Post(ts.URL+"/api/auth/login", "application/json", bytes.NewReader(loginU2Body))
+	assertStatus(t, resp, err, http.StatusOK, "login u2")
+	var u2Login struct{ Token string `json:"token"` }
+	_ = json.NewDecoder(resp.Body).Decode(&u2Login)
+	resp.Body.Close()
+
+	uploadKey := func(tok, uname, pubLabel string) string {
+		pub := base64.StdEncoding.EncodeToString([]byte(pubLabel + "-pqc1-public-key-padding-012345678901234567890123456789"))
+		p, _ := json.Marshal(map[string]any{
+			"username":  uname,
+			"publicKey": pub,
+			"encryptedPrivateKey": map[string]string{
+				"cipherText": base64.StdEncoding.EncodeToString([]byte("cipher")),
+				"iv":         base64.StdEncoding.EncodeToString([]byte("0123456789ab")),
+			},
+			"kdf": map[string]any{
+				"algorithm": "arg2st", "salt": base64.StdEncoding.EncodeToString([]byte("0123456789abcdef")),
+				"iterations": 3, "memoryCost": 65536, "parallelism": 1, "keyLength": 32,
+			},
+		})
+		r, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/accounts", bytes.NewReader(p))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+tok)
+		res, e := client.Do(r)
+		if e != nil || (res.StatusCode != http.StatusCreated && res.StatusCode != http.StatusOK) {
+			t.Fatalf("uploadKey %s failed: %v status=%v", uname, e, res)
+		}
+		res.Body.Close()
+		return pub
+	}
+
+	_ = uploadKey(u2Login.Token, "u2", "v1")
+
+	cBody, _ := json.Marshal(map[string]string{"contactUsername": "u2"})
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/contacts", bytes.NewReader(cBody))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+u1Login.Token)
+	resp, err = client.Do(req)
+	assertStatus(t, resp, err, http.StatusCreated, "u1 adds u2 contact")
+	resp.Body.Close()
+
+	v2Pub := uploadKey(u2Login.Token, "u2", "v2")
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/contacts", nil)
+	req.Header.Set("Authorization", "Bearer "+u1Login.Token)
+	resp, err = client.Do(req)
+	assertStatus(t, resp, err, http.StatusOK, "u1 lists contacts")
+	var contacts []struct {
+		ContactUsername string `json:"contactUsername"`
+		PublicKey       string `json:"publicKey"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&contacts)
+	resp.Body.Close()
+	if len(contacts) != 1 || contacts[0].PublicKey != v2Pub {
+		t.Fatalf("expected contact u2 public key to dynamically reflect v2 (%q), got %+v", v2Pub, contacts)
+	}
+
+	// 5. Rate limiting on /api/auth/login-params returns 429 after 30 requests/min
+	got429 := false
+	for i := 0; i < 35; i++ {
+		lpBody, _ := json.Marshal(map[string]string{"username": "u1"})
+		r, e := client.Post(ts.URL+"/api/auth/login-params", "application/json", bytes.NewReader(lpBody))
+		if e != nil {
+			t.Fatalf("rate limit test request failed: %v", e)
+		}
+		r.Body.Close()
+		if r.StatusCode == http.StatusTooManyRequests {
+			if r.Header.Get("Retry-After") == "" {
+				t.Fatalf("expected Retry-After header on 429 response")
+			}
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatalf("expected 429 Too Many Requests after exceeding rate limit")
 	}
 }

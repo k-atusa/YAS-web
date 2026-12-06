@@ -6,7 +6,9 @@ services:
     ports:
       - "4000:4000"
     environment:
+      # Domain name for WebAuthn passkeys and CORS allowlist (e.g. example.com in production)
       DOMAIN: localhost
+      # Optional; a random 32-byte secret is generated in memory if omitted.
       # JWT_SECRET: change-this-to-a-random-secret-key
     volumes:
       - ./data:/app/data

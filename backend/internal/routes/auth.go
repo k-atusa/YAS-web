@@ -17,30 +17,22 @@ import (
 	"yas-web-backend/internal/config"
 	"yas-web-backend/internal/db"
 	"yas-web-backend/internal/middleware"
+	"yas-web-backend/internal/models"
 	"yas-web-backend/internal/webauthn"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
-	"golang.org/x/crypto/argon2"
 	"golang.org/x/crypto/sha3"
 )
 
 const (
-	arg2stTime    uint32 = 3
-	arg2stMemory  uint32 = 262144 // 256 MiB in KiB (matches USAG arg2st specification)
-	arg2stThreads uint8  = 6
-	arg2stHashLen uint32 = 64
-	arg2stKeyLen  int    = 32
-	arg2stSaltLen int    = 16
+	authVerifierLen = 32
+	authSaltMinLen  = 16
+	authSaltMaxLen  = 64
+	serverSaltLen   = 16
 )
 
-var (
-	usernameRegex = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{1,15}$`)
-	upperRegex    = regexp.MustCompile(`[A-Z]`)
-	lowerRegex    = regexp.MustCompile(`[a-z]`)
-	numberRegex   = regexp.MustCompile(`[0-9]`)
-	specialRegex  = regexp.MustCompile(`[^A-Za-z0-9]`)
-)
+var usernameRegex = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]{1,15}$`)
 
 func validateUsername(username string) error {
 	if !usernameRegex.MatchString(username) {
@@ -51,6 +43,8 @@ func validateUsername(username string) error {
 
 func AuthRouter() http.Handler {
 	r := chi.NewRouter()
+	r.Use(middleware.RateLimit(30, time.Minute))
+	r.Post("/login-params", handleLoginParams)
 	r.Post("/signup", handleSignup)
 	r.Post("/login", handleLogin)
 	r.With(middleware.RequireAuth).Post("/verify-password", handleVerifyPassword)
@@ -58,57 +52,78 @@ func AuthRouter() http.Handler {
 	return r
 }
 
-type authRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
+func decodeBase64Exact(s string) ([]byte, error) {
+	cleaned := strings.TrimSpace(s)
+	if cleaned == "" {
+		return nil, errors.New("empty base64")
+	}
+	b, err := base64.StdEncoding.DecodeString(cleaned)
+	if err != nil {
+		return nil, err
+	}
+	if base64.StdEncoding.EncodeToString(b) != cleaned {
+		return nil, errors.New("non-canonical base64")
+	}
+	return b, nil
 }
 
-func deriveArg2stStoreKey(password string, salt []byte, timeCost, memoryCost uint32, threads uint8) []byte {
-	master := argon2.IDKey([]byte(password), salt, timeCost, memoryCost, threads, arg2stHashLen)
-	mac := hmac.New(sha3.New512, master)
-	mac.Write([]byte("PWHASH_ARG2ST"))
-	sum := mac.Sum(nil)
-	return sum[:arg2stKeyLen]
-}
+func hashClientAuthVerifier(verifierB64 string) (string, error) {
+	verifierBytes, err := decodeBase64Exact(verifierB64)
+	if err != nil || len(verifierBytes) != authVerifierLen {
+		return "", errors.New("invalid authVerifier")
+	}
 
-func hashPasswordArg2st(password string) (string, error) {
-	salt := make([]byte, arg2stSaltLen)
+	salt := make([]byte, serverSaltLen)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	storeKey := deriveArg2stStoreKey(password, salt, arg2stTime, arg2stMemory, arg2stThreads)
-	saltB64 := base64.RawStdEncoding.EncodeToString(salt)
-	keyB64 := base64.RawStdEncoding.EncodeToString(storeKey)
-	return fmt.Sprintf("$arg2st$v=%d$m=%d,t=%d,p=%d$%s$%s", argon2.Version, arg2stMemory, arg2stTime, arg2stThreads, saltB64, keyB64), nil
+
+	mac := hmac.New(sha3.New512, salt)
+	mac.Write([]byte("YAS_CLIENT_ARG2ST_V1:"))
+	mac.Write(verifierBytes)
+	digest := mac.Sum(nil)
+
+	return fmt.Sprintf(
+		"$client-arg2st$v=1$%s$%s",
+		base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(digest),
+	), nil
 }
 
-func verifyPasswordArg2st(password, encodedHash string) bool {
+func verifyClientAuthVerifier(verifierB64, encodedHash string) bool {
+	verifierBytes, err := decodeBase64Exact(verifierB64)
+	if err != nil || len(verifierBytes) != authVerifierLen {
+		return false
+	}
+
 	parts := strings.Split(encodedHash, "$")
-	if len(parts) != 6 || parts[1] != "arg2st" {
+	if len(parts) != 5 || parts[1] != "client-arg2st" || parts[2] != "v=1" {
 		return false
 	}
-	var version int
-	if _, err := fmt.Sscanf(parts[2], "v=%d", &version); err != nil || version != argon2.Version {
-		return false
-	}
-	var memory, timeCost uint32
-	var threads uint8
-	if _, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &memory, &timeCost, &threads); err != nil {
-		return false
-	}
-	if memory == 0 || timeCost == 0 || threads == 0 {
-		return false
-	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
+
+	salt, err := base64.RawStdEncoding.DecodeString(parts[3])
 	if err != nil || len(salt) == 0 {
 		return false
 	}
-	expectedKey, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(expectedKey) != arg2stKeyLen {
+	expectedDigest, err := base64.RawStdEncoding.DecodeString(parts[4])
+	if err != nil || len(expectedDigest) == 0 {
 		return false
 	}
-	actualKey := deriveArg2stStoreKey(password, salt, timeCost, memory, threads)
-	return subtle.ConstantTimeCompare(actualKey, expectedKey) == 1
+
+	mac := hmac.New(sha3.New512, salt)
+	mac.Write([]byte("YAS_CLIENT_ARG2ST_V1:"))
+	mac.Write(verifierBytes)
+	actualDigest := mac.Sum(nil)
+
+	return subtle.ConstantTimeCompare(actualDigest, expectedDigest) == 1
+}
+
+// fakeAuthSalt returns a deterministic 32-byte salt for unknown usernames to prevent user enumeration.
+func fakeAuthSalt(username string) string {
+	mac := hmac.New(sha3.New256, []byte(config.App.JWTSecret))
+	mac.Write([]byte("YAS_FAKE_AUTH_SALT_V1:"))
+	mac.Write([]byte(username))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func signToken(userID, username string) (string, error) {
@@ -123,8 +138,56 @@ func signToken(userID, username string) (string, error) {
 	return tok.SignedString([]byte(config.App.JWTSecret))
 }
 
+func writeLoginResponse(w http.ResponseWriter, user *models.User) {
+	token, err := signToken(user.ID, user.Username)
+	if err != nil {
+		log.Printf("Token sign failed: %v", err)
+		middleware.WriteJSON(w, http.StatusInternalServerError, map[string]string{"message": "로그인에 실패했습니다"})
+		return
+	}
+
+	hasPasskey, hasMasterKeyPasskey, _ := db.GetPasskeySummary(user.ID)
+
+	middleware.WriteJSON(w, http.StatusOK, map[string]any{
+		"token": token,
+		"user": map[string]string{
+			"id":       user.ID,
+			"username": user.Username,
+		},
+		"r0Salt":              user.R0Salt,
+		"hasPasskey":          hasPasskey,
+		"hasMasterKeyPasskey": hasMasterKeyPasskey,
+	})
+}
+
+func handleLoginParams(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Username string `json:"username"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Username == "" {
+		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "아이디를 입력해주세요"})
+		return
+	}
+
+	user, err := db.GetUserByUsername(body.Username)
+	if err != nil || user == nil || user.AuthSalt == "" {
+		middleware.WriteJSON(w, http.StatusOK, map[string]string{
+			"authSalt": fakeAuthSalt(body.Username),
+		})
+		return
+	}
+
+	middleware.WriteJSON(w, http.StatusOK, map[string]string{
+		"authSalt": user.AuthSalt,
+	})
+}
+
 func handleSignup(w http.ResponseWriter, r *http.Request) {
-	var body authRequest
+	var body struct {
+		Username     string `json:"username"`
+		AuthSalt     string `json:"authSalt"`
+		AuthVerifier string `json:"authVerifier"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "잘못된 요청입니다"})
 		return
@@ -134,29 +197,20 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": err.Error()})
 		return
 	}
-	if len(body.Password) < 10 {
-		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "비밀번호는 최소 10자 이상이어야 합니다"})
-		return
-	}
-	hasUpper := upperRegex.MatchString(body.Password)
-	hasLower := lowerRegex.MatchString(body.Password)
-	hasNumber := numberRegex.MatchString(body.Password)
-	hasSpecial := specialRegex.MatchString(body.Password)
-	if !hasUpper || !hasLower || !hasNumber || !hasSpecial {
-		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{
-			"message": "비밀번호가 약합니다: 대문자, 소문자, 숫자, 특수문자를 포함해주세요",
-		})
+
+	saltBytes, err := decodeBase64Exact(body.AuthSalt)
+	if err != nil || len(saltBytes) < authSaltMinLen || len(saltBytes) > authSaltMaxLen {
+		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "유효하지 않은 인증 솔트(authSalt)입니다"})
 		return
 	}
 
-	hash, err := hashPasswordArg2st(body.Password)
+	hash, err := hashClientAuthVerifier(body.AuthVerifier)
 	if err != nil {
-		log.Printf("Signup hash failed: %v", err)
-		middleware.WriteJSON(w, http.StatusInternalServerError, map[string]string{"message": "회원가입에 실패했습니다"})
+		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "유효하지 않은 인증 해시(authVerifier)입니다"})
 		return
 	}
 
-	user, err := db.CreateUser(body.Username, hash)
+	user, err := db.CreateUser(body.Username, strings.TrimSpace(body.AuthSalt), hash)
 	if err != nil {
 		if errors.Is(err, db.ErrConflict) {
 			middleware.WriteJSON(w, http.StatusConflict, map[string]string{"message": "이미 존재하는 사용자입니다"})
@@ -174,8 +228,11 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 }
 
 func handleLogin(w http.ResponseWriter, r *http.Request) {
-	var body authRequest
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Username == "" || body.Password == "" {
+	var body struct {
+		Username     string `json:"username"`
+		AuthVerifier string `json:"authVerifier"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Username == "" || body.AuthVerifier == "" {
 		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "잘못된 요청입니다"})
 		return
 	}
@@ -191,27 +248,12 @@ func handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !verifyPasswordArg2st(body.Password, user.PasswordHash) {
+	if !verifyClientAuthVerifier(body.AuthVerifier, user.PasswordHash) {
 		middleware.WriteJSON(w, http.StatusUnauthorized, map[string]string{"message": "아이디 또는 비밀번호가 올바르지 않습니다"})
 		return
 	}
 
-	token, err := signToken(user.ID, user.Username)
-	if err != nil {
-		log.Printf("Token sign failed: %v", err)
-		middleware.WriteJSON(w, http.StatusInternalServerError, map[string]string{"message": "로그인에 실패했습니다"})
-		return
-	}
-
-	middleware.WriteJSON(w, http.StatusOK, map[string]any{
-		"token": token,
-		"user": map[string]string{
-			"id":       user.ID,
-			"username": user.Username,
-		},
-		"r0Salt":     user.R0Salt,
-		"hasPasskey": len(user.WebAuthnCredentials) > 0,
-	})
+	writeLoginResponse(w, user)
 }
 
 func handleVerifyPassword(w http.ResponseWriter, r *http.Request) {
@@ -222,10 +264,10 @@ func handleVerifyPassword(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Password string `json:"password"`
+		AuthVerifier string `json:"authVerifier"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Password == "" {
-		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "비밀번호를 입력해주세요"})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.AuthVerifier == "" {
+		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "비밀번호 인증 정보가 필요합니다"})
 		return
 	}
 
@@ -235,7 +277,7 @@ func handleVerifyPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !verifyPasswordArg2st(body.Password, user.PasswordHash) {
+	if !verifyClientAuthVerifier(body.AuthVerifier, user.PasswordHash) {
 		middleware.WriteJSON(w, http.StatusUnauthorized, map[string]string{"message": "비밀번호가 올바르지 않습니다"})
 		return
 	}
@@ -262,10 +304,10 @@ func handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var body struct {
-		Password string `json:"password"`
+		AuthVerifier string `json:"authVerifier"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Password == "" {
-		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "비밀번호를 입력해주세요"})
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.AuthVerifier == "" {
+		middleware.WriteJSON(w, http.StatusBadRequest, map[string]string{"message": "비밀번호 인증 정보가 필요합니다"})
 		return
 	}
 
@@ -275,7 +317,7 @@ func handleDeleteAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !verifyPasswordArg2st(body.Password, user.PasswordHash) {
+	if !verifyClientAuthVerifier(body.AuthVerifier, user.PasswordHash) {
 		middleware.WriteJSON(w, http.StatusUnauthorized, map[string]string{"message": "비밀번호가 올바르지 않습니다"})
 		return
 	}

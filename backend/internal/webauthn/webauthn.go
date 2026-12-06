@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -62,20 +63,34 @@ func GenerateRegistrationOptions(username, userID, challenge string, existingCre
 		"attestation":        "none",
 		"excludeCredentials": excludeCreds,
 		"authenticatorSelection": map[string]any{
-			"residentKey":      "preferred",
-			"userVerification": "required",
+			"residentKey":        "required",
+			"requireResidentKey": true,
+			"userVerification":   "required",
 		},
+	}
+}
+
+func GenerateLoginOptions(challenge string) map[string]any {
+	return map[string]any{
+		"challenge":        challenge,
+		"rpId":             config.App.Domain,
+		"timeout":          60000,
+		"userVerification": "required",
+		"allowCredentials": []any{},
 	}
 }
 
 func GenerateAuthenticationOptions(challenge string, allowedCredentials []models.WebAuthnCredential) map[string]any {
 	allowCreds := make([]map[string]any, 0, len(allowedCredentials))
 	for _, cred := range allowedCredentials {
-		allowCreds = append(allowCreds, map[string]any{
-			"type":       "public-key",
-			"id":         cred.ID,
-			"transports": []string{"usb", "nfc", "ble", "internal"},
-		})
+		item := map[string]any{
+			"type": "public-key",
+			"id":   cred.ID,
+		}
+		if len(cred.Transports) > 0 {
+			item["transports"] = cred.Transports
+		}
+		allowCreds = append(allowCreds, item)
 	}
 
 	return map[string]any{
@@ -86,6 +101,13 @@ func GenerateAuthenticationOptions(challenge string, allowedCredentials []models
 	}
 }
 
+func NormalizeCredentialID(id string) (string, error) {
+	b, err := DecodeBase64Flexible(id)
+	if err != nil || len(b) == 0 {
+		return "", errors.New("invalid credentialId base64")
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
+}
 func DecodeBase64Flexible(s string) ([]byte, error) {
 	s = strings.TrimSpace(s)
 	if b, err := base64.StdEncoding.DecodeString(s); err == nil {
@@ -130,15 +152,17 @@ func VerifyClientData(clientDataJSONBytes []byte, expectedType, storedChallenge 
 	if cdata.Origin == "" {
 		return errors.New("missing origin in clientDataJSON")
 	}
+	parsedOrigin, err := url.Parse(cdata.Origin)
+	if err != nil || (parsedOrigin.Scheme != "https" && parsedOrigin.Scheme != "http") {
+		return fmt.Errorf("invalid origin: %q", cdata.Origin)
+	}
+	host := parsedOrigin.Hostname()
 	if config.App.Domain != "" && config.App.Domain != "localhost" {
-		if !strings.Contains(cdata.Origin, config.App.Domain) {
+		if !strings.EqualFold(host, config.App.Domain) {
 			return fmt.Errorf("origin mismatch: got %q, expected domain %q", cdata.Origin, config.App.Domain)
 		}
 	} else {
-		if !strings.HasPrefix(cdata.Origin, "http://localhost") &&
-			!strings.HasPrefix(cdata.Origin, "https://localhost") &&
-			!strings.HasPrefix(cdata.Origin, "http://127.0.0.1") &&
-			!strings.HasPrefix(cdata.Origin, "https://127.0.0.1") {
+		if host != "localhost" && host != "127.0.0.1" {
 			return fmt.Errorf("origin mismatch for localhost: got %q", cdata.Origin)
 		}
 	}
@@ -152,7 +176,9 @@ func VerifyAuthenticatorData(authData []byte, expectedRPID string, storedCounter
 
 	expectedHash := sha256.Sum256([]byte(expectedRPID))
 	if !bytes.Equal(authData[0:32], expectedHash[:]) {
-		// Allow fallback to localhost for local testing
+		if expectedRPID != "" && expectedRPID != "localhost" {
+			return 0, errors.New("rpIdHash mismatch")
+		}
 		localHash := sha256.Sum256([]byte("localhost"))
 		if !bytes.Equal(authData[0:32], localHash[:]) {
 			return 0, errors.New("rpIdHash mismatch")
@@ -162,6 +188,9 @@ func VerifyAuthenticatorData(authData []byte, expectedRPID string, storedCounter
 	flags := authData[32]
 	if flags&0x01 == 0 {
 		return 0, errors.New("user present (UP) flag not set")
+	}
+	if flags&0x04 == 0 {
+		return 0, errors.New("user verified (UV) flag not set")
 	}
 
 	newCounter := int(binary.BigEndian.Uint32(authData[33:37]))

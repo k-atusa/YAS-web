@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build && mkdir -p ../backend/internal/webui/static && rm -rf ../backend/internal/webui/static/* && cp -R dist/* ../backend/internal/webui/static/ && touch ../backend/internal/webui/static/.gitkeep",
+    "typecheck": "tsc --noEmit",
+    "build": "tsc && vite build && node scripts/sync-static.mjs",
     "preview": "vite preview"
   },
   "dependencies": {

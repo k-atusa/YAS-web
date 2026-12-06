@@ -52,14 +52,6 @@ func handleListContacts(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Update dynamic public keys for internal users
-	for i := range contacts {
-		acc, err := db.GetAccountByUsername(contacts[i].ContactUsername)
-		if err == nil && acc != nil && acc.PublicKey != "" {
-			contacts[i].PublicKey = acc.PublicKey
-		}
-	}
-
 	if contacts == nil {
 		contacts = []models.Contact{}
 	}

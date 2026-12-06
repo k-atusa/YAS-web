@@ -739,6 +739,14 @@ function randomBytes(n: number): Uint8Array {
   return b;
 }
 
+/**
+ * Generates a cryptographically random master key locally using CSPRNG
+ * and encodes it as Base64 (32 bytes = 256-bit entropy = 44 Base64 chars).
+ */
+export function generateRandomMasterKey(byteLength = 32): string {
+  return u8ToBase64(randomBytes(byteLength));
+}
+
 async function deriveArg2stAesKey(
   secretBytes: Uint8Array,
   salt: Uint8Array,
@@ -769,16 +777,13 @@ async function normalizePassphraseBytes(passphrase: string): Promise<Uint8Array>
   return NormPW(passphrase);
 }
 
-/**
- * 비밀번호 -> 결정적난수값0 (R0)
- * 계정별 무작위 32바이트 솔트(r0Salt)와 비밀번호를 사용하여 arg2st로 32바이트 결정적 난수값(R0)을 파생합니다.
- */
-export async function deriveDeterministicR0(
-  password: string,
-  r0SaltB64: string
+async function deriveArg2st32Bytes(
+  secret: string,
+  saltB64: string,
+  invalidSaltMessage: string
 ): Promise<Uint8Array> {
-  if (!r0SaltB64 || !r0SaltB64.trim()) {
-    throw new Error("계정 보안 솔트(r0Salt) 정보를 확인할 수 없습니다.");
+  if (!saltB64 || !saltB64.trim()) {
+    throw new Error(invalidSaltMessage);
   }
   const U = await waitForUsag();
   const NormPW = U.bencode.NormPW as (s: string) => Uint8Array;
@@ -789,13 +794,48 @@ export async function deriveDeterministicR0(
   ) => {
     KDF(pw: Uint8Array, salt: Uint8Array): Promise<[Uint8Array, Uint8Array]>;
   };
-  const r0Salt = base64ToU8(r0SaltB64.trim());
-  if (r0Salt.length < 16) {
-    throw new Error("유효하지 않은 계정 솔트(r0Salt) 길이입니다.");
+  const salt = base64ToU8(saltB64.trim());
+  if (salt.length < 16) {
+    throw new Error(invalidSaltMessage);
   }
   const hm = new HashMaster("arg2st", 32, 32);
-  const [, r0] = await hm.KDF(NormPW(password), r0Salt);
-  return r0;
+  const [, derived] = await hm.KDF(NormPW(secret), salt);
+  return derived;
+}
+
+export function generateRandomAuthSalt(): string {
+  return u8ToBase64(randomBytes(32));
+}
+
+/**
+ * 일반 계정 비밀번호 -> 클라이언트 측 arg2st 검증자 (authVerifier)
+ * 평문 비밀번호를 서버로 보내지 않고, 계정별 authSalt로 32바이트 arg2st 해시를 파생합니다.
+ */
+export async function deriveAccountAuthVerifier(
+  password: string,
+  authSaltB64: string
+): Promise<string> {
+  const derived = await deriveArg2st32Bytes(
+    password,
+    authSaltB64,
+    "유효하지 않은 계정 인증 솔트(authSalt)입니다."
+  );
+  return u8ToBase64(derived);
+}
+
+/**
+ * 비밀번호 -> 결정적난수값0 (R0)
+ * 계정별 무작위 32바이트 솔트(r0Salt)와 비밀번호를 사용하여 arg2st로 32바이트 결정적 난수값(R0)을 파생합니다.
+ */
+export async function deriveDeterministicR0(
+  password: string,
+  r0SaltB64: string
+): Promise<Uint8Array> {
+  return deriveArg2st32Bytes(
+    password,
+    r0SaltB64,
+    "계정 보안 솔트(r0Salt) 정보를 확인할 수 없습니다."
+  );
 }
 
 /**
@@ -1013,7 +1053,7 @@ export async function registerWebAuthnCredential(options: {
   timeout?: number;
   attestation?: "none" | "direct" | "indirect";
   authenticatorSelection?: any;
-  prfInput: Uint8Array;
+  prfInput?: Uint8Array;
 }): Promise<{
   credentialId: string;
   publicKey: string;
@@ -1023,43 +1063,47 @@ export async function registerWebAuthnCredential(options: {
   prfEnabled: boolean;
   prfOutput?: Uint8Array;
 }> {
-  if (!options.prfInput || options.prfInput.length < 32) {
-    throw new Error("인증 정보가 필요합니다.");
-  }
   const challengeBuffer = base64ToArrayBuffer(options.challenge);
   const userIdBuffer = base64ToArrayBuffer(options.user.id);
-  const prfSalt = asBuf(options.prfInput);
+  const hasPrfInput = Boolean(options.prfInput && options.prfInput.length >= 32);
   const excludeCredentials = (options.excludeCredentials || []).map((cred) => ({
     type: (cred.type || "public-key") as "public-key",
     id: base64ToArrayBuffer(cred.id),
     transports: cred.transports as AuthenticatorTransport[] | undefined,
   }));
 
-  const credential = (await navigator.credentials.create({
-    publicKey: {
-      challenge: challengeBuffer,
-      rp: options.rp,
-      user: {
-        id: userIdBuffer,
-        name: options.user.name,
-        displayName: options.user.displayName,
-      },
-      pubKeyCredParams: options.pubKeyCredParams,
-      excludeCredentials: excludeCredentials.length > 0 ? excludeCredentials : undefined,
-      timeout: options.timeout || 60000,
-      attestation: options.attestation || "direct",
-      authenticatorSelection: options.authenticatorSelection || {
-        residentKey: "preferred",
-        userVerification: "required",
-      },
-      extensions: {
-        prf: {
-          eval: {
-            first: prfSalt,
-          },
-        },
-      } as any,
+  const publicKeyOptions: PublicKeyCredentialCreationOptions = {
+    challenge: challengeBuffer,
+    rp: options.rp,
+    user: {
+      id: userIdBuffer,
+      name: options.user.name,
+      displayName: options.user.displayName,
     },
+    pubKeyCredParams: options.pubKeyCredParams,
+    excludeCredentials: excludeCredentials.length > 0 ? excludeCredentials : undefined,
+    timeout: options.timeout || 60000,
+    attestation: options.attestation || "none",
+    authenticatorSelection: options.authenticatorSelection || {
+      residentKey: "required",
+      requireResidentKey: true,
+      userVerification: "required",
+    },
+    ...(hasPrfInput
+      ? {
+          extensions: {
+            prf: {
+              eval: {
+                first: asBuf(options.prfInput!),
+              },
+            },
+          } as any,
+        }
+      : {}),
+  };
+
+  const credential = (await navigator.credentials.create({
+    publicKey: publicKeyOptions,
   })) as PublicKeyCredential | null;
 
   if (!credential) throw new Error("WebAuthn registration cancelled");
@@ -1093,10 +1137,11 @@ export async function registerWebAuthnCredential(options: {
 
 export async function authenticateWithWebAuthn(options: {
   challenge: string;
+  rpId?: string;
   allowCredentials?: Array<{ type: "public-key"; id: string; transports?: string[] }>;
   timeout?: number;
   userVerification?: "required" | "preferred" | "discouraged";
-  prfInput: Uint8Array;
+  prfInput?: Uint8Array;
 }): Promise<{
   credentialId: string;
   clientDataJSON: string;
@@ -1105,31 +1150,35 @@ export async function authenticateWithWebAuthn(options: {
   counter: number;
   prfOutput?: Uint8Array;
 }> {
-  if (!options.prfInput || options.prfInput.length < 32) {
-    throw new Error("인증 정보가 필요합니다.");
-  }
   const challengeBuffer = base64ToArrayBuffer(options.challenge);
   const allowCredentials = (options.allowCredentials || []).map((cred) => ({
     type: cred.type as "public-key",
     id: base64ToArrayBuffer(cred.id),
     transports: cred.transports as AuthenticatorTransport[] | undefined,
   }));
-  const prfSalt = asBuf(options.prfInput);
+  const hasPrfInput = Boolean(options.prfInput && options.prfInput.length >= 32);
+
+  const publicKeyOptions: PublicKeyCredentialRequestOptions = {
+    challenge: challengeBuffer,
+    ...(options.rpId ? { rpId: options.rpId } : {}),
+    timeout: options.timeout || 60000,
+    userVerification: options.userVerification || "required",
+    allowCredentials: allowCredentials.length > 0 ? allowCredentials : undefined,
+    ...(hasPrfInput
+      ? {
+          extensions: {
+            prf: {
+              eval: {
+                first: asBuf(options.prfInput!),
+              },
+            },
+          } as any,
+        }
+      : {}),
+  };
 
   const assertion = (await navigator.credentials.get({
-    publicKey: {
-      challenge: challengeBuffer,
-      timeout: options.timeout || 60000,
-      userVerification: options.userVerification || "required",
-      allowCredentials: allowCredentials.length > 0 ? allowCredentials : undefined,
-      extensions: {
-        prf: {
-          eval: {
-            first: prfSalt,
-          },
-        },
-      } as any,
-    },
+    publicKey: publicKeyOptions,
   })) as PublicKeyCredential | null;
   if (!assertion) throw new Error("WebAuthn authentication cancelled");
 
@@ -1137,7 +1186,7 @@ export async function authenticateWithWebAuthn(options: {
   const authData = new Uint8Array(response.authenticatorData);
   const counterBytes = authData.slice(33, 37);
   const counter =
-    (counterBytes[0] << 24) | (counterBytes[1] << 16) | (counterBytes[2] << 8) | counterBytes[3];
+    ((counterBytes[0] << 24) | (counterBytes[1] << 16) | (counterBytes[2] << 8) | counterBytes[3]) >>> 0;
 
   let credentialId = "";
   if ("rawId" in assertion && assertion.rawId) {
